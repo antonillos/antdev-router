@@ -43,6 +43,45 @@ The example uses jq to extract the reservation token. The first selection previe
 - State lives in `$XDG_STATE_HOME/antdev-router/attempts.sqlite` or `~/.local/state/antdev-router/attempts.sqlite`. Keep it local and private. Use the same absolute database path on every call. Reservations reject temporary and in-memory databases because a new process would lose the pending token. It stores identifiers, paths, models, providers, tokens and results, never prompts. History persists until explicitly removed outside the CLI.
 - Commands print JSON on success. Check exit status before parsing. Runtime errors return nonzero with JSON on stderr. Argument errors show CLI usage. Doctor validates the catalog and initializes an in-memory schema. It does not probe providers or client registrations.
 
+## MCP server
+
+Launch the stdio server with `antdev-router mcp`. The client sends MCP requests on stdin and reads protocol messages on stdout. Tool results use `structuredContent`. The server does not launch or monitor workers.
+
+For a separate database or catalog, put `--db /absolute/path/to/attempts.sqlite` or `--config /absolute/path/to/routing.toml` in the server command. The CLI and MCP share reservations when they use the same persistent database and scope. Tools do not accept database or catalog paths. Use the same catalog for both interfaces. Keep the database and stdio connection private.
+
+All scoped tools take this `scope` object:
+
+```json
+{"client":"codex","session":"demo","repo":"/absolute/checkout","task":"work-1","role":"c2"}
+```
+
+The repository must be an existing absolute directory. The server canonicalizes it. The task and session IDs must be nonempty and contain no secrets.
+
+| Tool | Arguments | Structured result |
+| --- | --- | --- |
+| `route_select` | `scope`, `available` (array of model IDs), optional `reserve` and `reconciled` (both default to false) | `profile`, `model`, `effort`, `provider`, `attempt`, and `token` only for a reservation |
+| `route_report` | `scope`, `token`, `result` | `{"result":"success"}` for a successful worker outcome |
+| `route_status` | `scope` | `{"attempts":[...]}` in attempt order. Entries contain `attempt`, `role`, `model`, `token` and `result`. |
+| `route_reconcile` | `scope`, `token`, `result`, `terminated: true`, `effects_checked: true` | `{"result":"provider-error"}` for a confirmed provider failure |
+| `route_catalog` | `{}` | `{"catalog":{...}}` with clients, roles and ordered choices |
+| `route_doctor` | `{}` | `version`, `clients` and `storage: "ok"` |
+
+For example, call `route_select` with these arguments to preview a choice:
+
+```json
+{"scope":{"client":"codex","session":"demo","repo":"/absolute/checkout","task":"work-1","role":"c2"},"available":["gpt-6.1-terra","gpt-6.2-sol"]}
+```
+
+The default catalog returns:
+
+```json
+{"model":"gpt-6.1-terra","profile":"antdev_worker","effort":"low","provider":"openai","attempt":1}
+```
+
+Call again with `reserve: true` before launch. Report each reservation once with its token. Valid results are `success`, `blocked`, `provider-error`, `timeout`, `unavailable` and `rate-limit`. After a supervisor restart, use status to recover a pending token. Reconcile only after confirming worker termination and checking external effects. Reconciliation records an outcome for the existing attempt. It never resets the attempt budget or creates a new reservation. After a confirmed technical result and reconciliation of prior effects, use `reserve: true` and `reconciled: true` to reserve a retry.
+
+Tool failures set `isError: true` with `structuredContent` containing a stable `code` and a human-readable `message`. Codes are `invalid_arguments`, `unknown_tool`, `unknown_route`, `role_mismatch`, `budget_exhausted`, `task_not_retryable`, `reconciliation_required`, `reservation_not_pending`, `no_eligible_model` and `storage_error`. Protocol errors use normal MCP JSON-RPC errors.
+
 ## Development
 
 ```sh

@@ -1,0 +1,296 @@
+use crate::{Cli, open_db};
+use antdev_router::{Catalog, DEFAULT, Scope, init, parse, report, select, status};
+use anyhow::{Context, Result, ensure};
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
+    model::{CallToolRequestParams, CallToolResponse, CallToolResult},
+    schemars::{self, JsonSchema},
+    service::RequestContext,
+    tool, tool_handler, tool_router,
+};
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf, sync::Mutex};
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Identity {
+    client: String,
+    session: String,
+    repo: PathBuf,
+    task: String,
+    role: String,
+}
+
+impl Identity {
+    fn resolve(self, catalog: &Catalog) -> Result<Scope> {
+        ensure!(
+            !self.session.trim().is_empty() && !self.task.trim().is_empty(),
+            "empty task or session"
+        );
+        ensure!(
+            catalog
+                .get(&self.client)
+                .is_some_and(|roles| roles.contains_key(&self.role)),
+            "unknown route"
+        );
+        ensure!(self.repo.is_absolute(), "repository path must be absolute");
+        let repo = self
+            .repo
+            .canonicalize()
+            .context("invalid repository path")?;
+        ensure!(repo.is_dir(), "invalid repository path");
+        Ok(Scope {
+            client: self.client,
+            session: self.session,
+            repo: repo
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non UTF-8 path"))?,
+            task: self.task,
+            role: self.role,
+        })
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    scope: Identity,
+    available: Vec<String>,
+    #[serde(default)]
+    reserve: bool,
+    #[serde(default)]
+    reconciled: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Lookup {
+    scope: Identity,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+enum Outcome {
+    Success,
+    Blocked,
+    ProviderError,
+    Timeout,
+    Unavailable,
+    RateLimit,
+}
+
+impl Outcome {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Blocked => "blocked",
+            Self::ProviderError => "provider-error",
+            Self::Timeout => "timeout",
+            Self::Unavailable => "unavailable",
+            Self::RateLimit => "rate-limit",
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    scope: Identity,
+    token: String,
+    result: Outcome,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Reconcile {
+    scope: Identity,
+    token: String,
+    result: Outcome,
+    terminated: bool,
+    effects_checked: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+struct Router {
+    db: Mutex<Connection>,
+    catalog: Catalog,
+    tool_router: ToolRouter<Self>,
+}
+
+fn error(code: &str, message: &str) -> CallToolResult {
+    CallToolResult::structured_error(json!({"code": code, "message": message}))
+}
+
+fn reply(result: Result<Value>) -> CallToolResult {
+    match result {
+        Ok(value) => CallToolResult::structured(value),
+        Err(err) => {
+            let message = err.to_string();
+            let code = match message.as_str() {
+                "empty task or session"
+                | "repository path must be absolute"
+                | "invalid repository path"
+                | "non UTF-8 path"
+                | "available must contain nonempty model IDs"
+                | "reconciled requires reserve" => "invalid_arguments",
+                "unknown route" => "unknown_route",
+                "role mismatch" => "role_mismatch",
+                "launch budget exhausted" => "budget_exhausted",
+                "pending or terminal task" => "task_not_retryable",
+                "reconcile prior effects first" | "confirm termination and check effects first" => {
+                    "reconciliation_required"
+                }
+                "unknown or closed reservation" => "reservation_not_pending",
+                "no eligible model" => "no_eligible_model",
+                _ => return error("storage_error", "Router state operation failed"),
+            };
+            error(code, &message)
+        }
+    }
+}
+
+impl Router {
+    fn with_db(&self, action: impl FnOnce(&mut Connection) -> Result<Value>) -> CallToolResult {
+        reply(
+            self.db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("database lock poisoned"))
+                .and_then(|mut db| action(&mut db)),
+        )
+    }
+}
+
+#[tool_router]
+impl Router {
+    #[tool(description = "Preview an eligible model or atomically reserve one launch")]
+    fn route_select(&self, Parameters(input): Parameters<Selection>) -> CallToolResult {
+        self.with_db(|db| {
+            ensure!(
+                !input.available.is_empty()
+                    && input.available.iter().all(|id| !id.trim().is_empty()),
+                "available must contain nonempty model IDs"
+            );
+            ensure!(
+                !input.reconciled || input.reserve,
+                "reconciled requires reserve"
+            );
+            let scope = input.scope.resolve(&self.catalog)?;
+            let route = &self.catalog[&scope.client][&scope.role];
+            select(
+                db,
+                &scope,
+                route,
+                &input.available,
+                input.reserve,
+                input.reconciled,
+            )
+        })
+    }
+
+    #[tool(description = "Report a verified outcome once for a pending reservation")]
+    fn route_report(&self, Parameters(input): Parameters<Report>) -> CallToolResult {
+        self.with_db(|db| {
+            let scope = input.scope.resolve(&self.catalog)?;
+            report(db, &scope, &input.token, input.result.as_str())
+        })
+    }
+
+    #[tool(description = "Read the ordered attempts for a task")]
+    fn route_status(&self, Parameters(input): Parameters<Lookup>) -> CallToolResult {
+        self.with_db(|db| {
+            let scope = input.scope.resolve(&self.catalog)?;
+            let attempts = status(db, &scope)?;
+            ensure!(
+                attempts.iter().all(|attempt| attempt["role"] == scope.role),
+                "role mismatch"
+            );
+            Ok(json!({"attempts": attempts}))
+        })
+    }
+
+    #[tool(
+        description = "Record a recovered pending attempt after confirming termination and effects"
+    )]
+    fn route_reconcile(&self, Parameters(input): Parameters<Reconcile>) -> CallToolResult {
+        self.with_db(|db| {
+            ensure!(
+                input.terminated && input.effects_checked,
+                "confirm termination and check effects first"
+            );
+            let scope = input.scope.resolve(&self.catalog)?;
+            report(db, &scope, &input.token, input.result.as_str())
+        })
+    }
+
+    #[tool(description = "Read the configured client, role and model catalog")]
+    fn route_catalog(&self, Parameters(_): Parameters<Empty>) -> CallToolResult {
+        CallToolResult::structured(json!({"catalog": self.catalog}))
+    }
+
+    #[tool(description = "Check router version, catalog and SQLite access")]
+    fn route_doctor(&self, Parameters(_): Parameters<Empty>) -> CallToolResult {
+        self.with_db(|db| {
+            db.query_row("SELECT count(*) FROM attempts", [], |row| row.get::<_, i64>(0))?;
+            Ok(json!({"version": env!("CARGO_PKG_VERSION"), "clients": self.catalog.keys().collect::<Vec<_>>(), "storage": "ok"}))
+        })
+    }
+}
+
+#[tool_handler(router = self.tool_router, name = "antdev-router")]
+impl ServerHandler for Router {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if !self.tool_router.has_route(request.name.as_ref()) {
+            return Ok(CallToolResponse::Complete(error(
+                "unknown_tool",
+                "Unknown router tool",
+            )));
+        }
+        let response = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await;
+        match response {
+            Ok(CallToolResponse::Complete(result)) if result.structured_content.is_some() => {
+                Ok(CallToolResponse::Complete(result))
+            }
+            _ => Ok(CallToolResponse::Complete(error(
+                "invalid_arguments",
+                "Arguments do not match the tool schema",
+            ))),
+        }
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+pub(super) async fn serve(cli: Cli) -> Result<()> {
+    let source = cli.config.map(fs::read_to_string).transpose()?;
+    let catalog = parse(source.as_deref().unwrap_or(DEFAULT))?;
+    let db = open_db(cli.db)?;
+    ensure!(
+        db.path().is_some_and(|path| !path.is_empty()),
+        "MCP requires a persistent database"
+    );
+    init(&db)?;
+    let server = Router {
+        db: Mutex::new(db),
+        catalog,
+        tool_router: Router::tool_router(),
+    };
+    server
+        .serve(rmcp::transport::stdio())
+        .await?
+        .waiting()
+        .await?;
+    Ok(())
+}

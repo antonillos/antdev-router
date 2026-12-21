@@ -1,3 +1,5 @@
+mod mcp;
+
 use antdev_router::{DEFAULT, Scope, init, parse, report, select, status};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -31,6 +33,7 @@ struct Identity {
 #[derive(Subcommand)]
 enum Command {
     Doctor,
+    Mcp,
     Status(Identity),
     Select {
         #[command(flatten)]
@@ -51,9 +54,31 @@ enum Command {
         result: String,
     },
 }
+fn open_db(db: Option<PathBuf>) -> Result<Connection> {
+    let path = match db {
+        Some(path) => path,
+        None => {
+            let base = env::var_os("XDG_STATE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+                .context("set HOME or --db")?;
+            let dir = base.join("antdev-router");
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.recursive(true).create(&dir)?;
+            dir.join("attempts.sqlite")
+        }
+    };
+    Ok(Connection::open(path)?)
+}
+
 fn run(cli: Cli) -> Result<Value> {
     let id = match &cli.command {
-        Command::Doctor => None,
+        Command::Doctor | Command::Mcp => None,
         Command::Select { scope, .. } | Command::Report { scope, .. } | Command::Status(scope) => {
             Some(scope)
         }
@@ -82,25 +107,7 @@ fn run(cli: Cli) -> Result<Value> {
         task: id.task.clone(),
         session: id.session.clone(),
     };
-    let path = match cli.db {
-        Some(path) => path,
-        None => {
-            let base = env::var_os("XDG_STATE_HOME")
-                .map(PathBuf::from)
-                .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-                .context("set HOME or --db")?;
-            let dir = base.join("antdev-router");
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.recursive(true).create(&dir)?;
-            dir.join("attempts.sqlite")
-        }
-    };
-    let mut db = Connection::open(path)?;
+    let mut db = open_db(cli.db)?;
     if matches!(cli.command, Command::Select { reserve: true, .. }) {
         ensure!(
             db.path().is_some_and(|p| !p.is_empty()),
@@ -123,12 +130,19 @@ fn run(cli: Cli) -> Result<Value> {
         }
         Command::Status(_) => Ok(json!(status(&db, &s)?)),
         Command::Report { token, result, .. } => report(&db, &s, &token, &result),
-        Command::Doctor => unreachable!(),
+        Command::Doctor | Command::Mcp => unreachable!(),
     }
 }
 fn main() {
-    match run(Cli::parse()) {
-        Ok(value) => println!("{value}"),
+    let cli = Cli::parse();
+    let result = if matches!(cli.command, Command::Mcp) {
+        mcp::serve(cli).map(|()| None)
+    } else {
+        run(cli).map(Some)
+    };
+    match result {
+        Ok(Some(value)) => println!("{value}"),
+        Ok(None) => {}
         Err(e) => {
             eprintln!("{}", json!({"error":e.to_string()}));
             std::process::exit(1)

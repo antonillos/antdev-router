@@ -13,7 +13,7 @@ pub struct Choice {
     effort: String,
     provider: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Route {
     choices: Vec<Choice>,

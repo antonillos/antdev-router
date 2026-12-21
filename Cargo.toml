@@ -7,6 +7,8 @@ repository = "https://github.com/antonillos/antdev-router"
 license = "MIT"
 
 [dependencies]
+rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "transport-io", "schemars"] }
+tokio = { version = "1", features = ["rt", "macros"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
