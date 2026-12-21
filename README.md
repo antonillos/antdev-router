@@ -7,11 +7,11 @@ A local Rust CLI and library for deterministic model selection in OpenCode and C
 From a checkout with current stable Rust and a C compiler for bundled SQLite:
 
 ```sh
-cargo install --path . --locked
+./install.sh
 antdev-router doctor
 ```
 
-Add the Cargo bin directory to PATH in each client. Alternatively install from Git with `cargo install --git https://github.com/antonillos/antdev-router --locked`. The [skills](https://github.com/antonillos/antonillos-skills) describe the supervisor workflow. No plugin, daemon or MCP registration is required.
+The script builds from the checkout using `Cargo.lock` and installs to Cargo's bin directory (typically `~/.cargo/bin`). Add that directory to PATH in each client. Use `./install.sh --root /path/to/prefix` to install into a different prefix. Alternatively install from Git with `cargo install --git https://github.com/antonillos/antdev-router --locked`. The [skills](https://github.com/antonillos/antonillos-skills) describe the supervisor workflow. No plugin, daemon or MCP registration is required.
 
 ## Try it locally
 
