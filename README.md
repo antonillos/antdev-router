@@ -1,93 +1,50 @@
-# antdev-router
+<p align="center">
+  <img src="antdev-router.svg" width="128" alt="antDev Router">
+</p>
 
-A local Rust CLI and library for deterministic model selection in OpenCode and Codex. The supervisor supplies eligible models, launches the selected profile and reports the outcome. The router never calls a model, starts a worker, changes permissions or edits client configuration.
+<h1 align="center">antDev · Router</h1>
 
-## Install
+<p align="center">
+  Choose a model for each Codex or OpenCode task and keep retries safe across restarts.<br>
+  The CLI and MCP server share one local SQLite database.
+</p>
 
-From a checkout with current stable Rust and a C compiler for bundled SQLite:
+<p align="center">
+  <a href="#quick-start"><strong>Quick start</strong></a> ·
+  <a href="#mcp-server">MCP server</a> ·
+  <a href="config/routing.toml">Model catalog</a> ·
+  <a href="REFERENCE.md">Reference</a> ·
+  <a href="https://github.com/antonillos/antonillos-skills">antDev skills</a>
+</p>
+
+## Quick start
+
+From a checkout with stable Rust and a C compiler, run:
 
 ```sh
 ./install.sh
 antdev-router doctor
 ```
 
-The script builds from the checkout using `Cargo.lock` and installs to Cargo's bin directory (typically `~/.cargo/bin`). Add that directory to PATH in each client. Use `./install.sh --root /path/to/prefix` to install into a different prefix. Alternatively install from Git with `cargo install --git https://github.com/antonillos/antdev-router --locked`. The [skills](https://github.com/antonillos/antonillos-skills) describe the supervisor workflow. No plugin, daemon or MCP registration is required.
+Add Cargo’s bin directory (usually `~/.cargo/bin`) to your PATH. Preview a choice using the models available to your client:
 
-## Try it locally
-
-Use an isolated database for this example. The example uses simulated outcomes. In real work report only verified results.
-
-```bash
-db=$(mktemp -d)/demo.sqlite
-scope=(--client opencode --session demo --repo "$PWD" --task commit-1 --role commit)
-models=gpt-6.1-terra,gpt-6.2-sol
-antdev-router --db "$db" select "${scope[@]}" --available "$models"
-choice=$(antdev-router --db "$db" select "${scope[@]}" --available "$models" --reserve)
-echo "$choice"
-token=$(printf '%s' "$choice" | jq -r .token)
-antdev-router --db "$db" report "${scope[@]}" --token "$token" --result provider-error
-antdev-router --db "$db" status "${scope[@]}"
-# Only after checking termination and reconciling partial effects:
-antdev-router --db "$db" select "${scope[@]}" --available "$models" --reserve --reconciled
+```sh
+antdev-router select --client codex --repo "$PWD" --session demo \
+  --task review-1 --role c2 --available gpt-6.1-terra,gpt-6.2-sol
 ```
 
-The example uses jq to extract the reservation token. The first selection previews Terra without reserving it. Only a successful reservation authorizes a launch under the caller's existing permissions. The final selection reserves Sol. Report that reservation with its own token when done.
+A preview leaves the retry budget intact. The supervisor reserves a choice before launching a worker and reports the outcome using the returned token. A pending reservation blocks duplicate launches, even after a restart. Each task allows up to three attempts.
 
-## Policy
-
-- Use the same canonical checkout path, client, parent session ID and stable task ID across retries and restarts. IDs must be opaque and contain no secrets. A task cannot switch roles. Separate sessions and checkouts have independent budgets.
-- [routing.toml](config/routing.toml) is embedded at build time. Pass `--config PATH` for a trusted replacement. Supply a comma-separated allowlist of verified model IDs matching the catalog, without provider paths or effort suffixes. Verify the provider, profile and effort separately. Do not mix providers under one model ID. Available roles are `commit`, `c0` through `c3`, and `synthesis`. Pinned jobs and tighter role limits take priority.
-- Each task has at most three reservations. SQLite serializes selection and reservation. A pending attempt blocks another launch even after a crash. Recover its token with status. Do not report a timeout from silence alone. Never clear a pending reservation without reconciling the worker and any external effects.
-- Report `success` or `blocked` to close the task. Use `blocked` for denials, cancellation, signing errors and non-retryable failures. Technical results are `provider-error`, `timeout`, `unavailable` and `rate-limit`. A retry requires `--reconciled`, an assertion by the caller. Respect provider cooldowns and exclude affected candidates.
-- Skip previously attempted models. Two technical failures quarantine a model for the session within this client and checkout. Rate limits on two distinct models of one provider quarantine that provider. No eligible choice means stop. The router cannot enforce a launch outside this protocol.
-- State lives in `$XDG_STATE_HOME/antdev-router/attempts.sqlite` or `~/.local/state/antdev-router/attempts.sqlite`. Keep it local and private. Use the same absolute database path on every call. Reservations reject temporary and in-memory databases because a new process would lose the pending token. It stores identifiers, paths, models, providers, tokens and results, never prompts. History persists until explicitly removed outside the CLI.
-- Commands print JSON on success. Check exit status before parsing. Runtime errors return nonzero with JSON on stderr. Argument errors show CLI usage. Doctor validates the catalog and initializes an in-memory schema. It does not probe providers or client registrations.
+[Try a complete reservation and retry](REFERENCE.md#try-it-locally) · [Routing rules](REFERENCE.md#policy)
 
 ## MCP server
 
-Launch the stdio server with `antdev-router mcp`. The client sends MCP requests on stdin and reads protocol messages on stdout. Tool results use `structuredContent`. The server does not launch or monitor workers.
+Configure your client to run `antdev-router mcp` over stdio. Use the same database, catalog and task identifiers as the CLI.
 
-For a separate database or catalog, put `--db /absolute/path/to/attempts.sqlite` or `--config /absolute/path/to/routing.toml` in the server command. The CLI and MCP share reservations when they use the same persistent database and scope. Tools do not accept database or catalog paths. Use the same catalog for both interfaces. Keep the database and stdio connection private.
+| Task | Tools |
+| --- | --- |
+| Check the setup and available routes | `route_doctor`, `route_catalog` |
+| Preview or reserve a model and record the outcome | `route_select`, `route_report` |
+| Inspect or recover a pending attempt | `route_status`, `route_reconcile` |
 
-All scoped tools take this `scope` object:
-
-```json
-{"client":"codex","session":"demo","repo":"/absolute/checkout","task":"work-1","role":"c2"}
-```
-
-The repository must be an existing absolute directory. The server canonicalizes it. The task and session IDs must be nonempty and contain no secrets.
-
-| Tool | Arguments | Structured result |
-| --- | --- | --- |
-| `route_select` | `scope`, `available` (array of model IDs), optional `reserve` and `reconciled` (both default to false) | `profile`, `model`, `effort`, `provider`, `attempt`, and `token` only for a reservation |
-| `route_report` | `scope`, `token`, `result` | `{"result":"success"}` for a successful worker outcome |
-| `route_status` | `scope` | `{"attempts":[...]}` in attempt order. Entries contain `attempt`, `role`, `model`, `token` and `result`. |
-| `route_reconcile` | `scope`, `token`, `result`, `terminated: true`, `effects_checked: true` | `{"result":"provider-error"}` for a confirmed provider failure |
-| `route_catalog` | `{}` | `{"catalog":{...}}` with clients, roles and ordered choices |
-| `route_doctor` | `{}` | `version`, `clients` and `storage: "ok"` |
-
-For example, call `route_select` with these arguments to preview a choice:
-
-```json
-{"scope":{"client":"codex","session":"demo","repo":"/absolute/checkout","task":"work-1","role":"c2"},"available":["gpt-6.1-terra","gpt-6.2-sol"]}
-```
-
-The default catalog returns:
-
-```json
-{"model":"gpt-6.1-terra","profile":"antdev_worker","effort":"low","provider":"openai","attempt":1}
-```
-
-Call again with `reserve: true` before launch. Report each reservation once with its token. Valid results are `success`, `blocked`, `provider-error`, `timeout`, `unavailable` and `rate-limit`. After a supervisor restart, use status to recover a pending token. Reconcile only after confirming worker termination and checking external effects. Reconciliation records an outcome for the existing attempt. It never resets the attempt budget or creates a new reservation. After a confirmed technical result and reconciliation of prior effects, use `reserve: true` and `reconciled: true` to reserve a retry.
-
-Tool failures set `isError: true` with `structuredContent` containing a stable `code` and a human-readable `message`. Codes are `invalid_arguments`, `unknown_tool`, `unknown_route`, `role_mismatch`, `budget_exhausted`, `task_not_retryable`, `reconciliation_required`, `reservation_not_pending`, `no_eligible_model` and `storage_error`. Protocol errors use normal MCP JSON-RPC errors.
-
-## Development
-
-```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-```
-
-Licensed under MIT.
+[MCP arguments, results and errors](REFERENCE.md#mcp-server) · [Tests and quality gates](REFERENCE.md#development) · [MIT license](LICENSE)

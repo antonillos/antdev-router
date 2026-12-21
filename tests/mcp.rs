@@ -91,8 +91,19 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        drop(self.child.stdin.take());
+        if !std::thread::panicking()
+            && matches!(
+                self.output.recv_timeout(Duration::from_secs(10)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            )
+        {
+            assert!(self.child.wait().unwrap().success());
+        } else {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            assert!(std::thread::panicking(), "MCP did not close cleanly");
+        }
     }
 }
 
@@ -253,6 +264,67 @@ fn cli_and_mcp_share_state_after_server_restart() {
         ok(server.tool("route_status", status_args))["attempts"],
         cli(&db, repo, "status", &[])
     );
+}
+
+#[test]
+fn reports_each_supported_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(&dir.path().join("router.sqlite"));
+    for result in [
+        "success",
+        "blocked",
+        "provider-error",
+        "timeout",
+        "unavailable",
+        "rate-limit",
+    ] {
+        let mut scope = scope(dir.path());
+        scope["session"] = json!(result);
+        let reservation = ok(server.tool("route_select", selection(&scope, true)));
+        let report = json!({"scope": scope, "token": reservation["token"], "result": result});
+        assert_eq!(ok(server.tool("route_report", report))["result"], result);
+        let history = ok(server.tool("route_status", json!({"scope": scope})));
+        assert_eq!(history["attempts"][0]["result"], result);
+    }
+}
+
+#[test]
+fn uses_default_database_under_xdg_or_home() {
+    let dir = tempfile::tempdir().unwrap();
+    for xdg in [false, true] {
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(dir.path())
+            .env_remove("XDG_STATE_HOME")
+            .env("HOME", dir.path());
+        let state = if xdg {
+            let path = dir.path().join("xdg-state");
+            command.env("XDG_STATE_HOME", &path);
+            path
+        } else {
+            dir.path().join(".local/state")
+        };
+        let output = command
+            .args([
+                "status",
+                "--client",
+                "codex",
+                "--session",
+                "s",
+                "--task",
+                "t",
+                "--role",
+                "c2",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(state.join("antdev-router/attempts.sqlite").is_file());
+    }
 }
 
 #[test]

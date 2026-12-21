@@ -76,7 +76,7 @@ pub fn init(db: &Connection) -> Result<()> {
 pub fn status(db: &Connection, s: &Scope) -> Result<Vec<Value>> {
     let mut stmt =
         db.prepare("SELECT n,role,model,token,result FROM attempts WHERE task=? ORDER BY n")?;
-    let rows=stmt.query_map([s.key()],|r|Ok(json!({"attempt":r.get::<_,usize>(0)?,"role":r.get::<_,String>(1)?,"model":r.get::<_,String>(2)?,"token":r.get::<_,String>(3)?,"result":r.get::<_,String>(4)?})))?;
+    let rows=stmt.query_map([s.key()],|r|Ok(json!({"attempt":r.get::<_,i64>(0)?,"role":r.get::<_,String>(1)?,"model":r.get::<_,String>(2)?,"token":r.get::<_,String>(3)?,"result":r.get::<_,String>(4)?})))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -105,7 +105,7 @@ pub fn select(
         !reserve || history.is_empty() || reconciled,
         "reconcile prior effects first"
     );
-    let n = history.len() + 1;
+    let n = i64::try_from(history.len())? + 1;
     for c in &route.choices {
         if !available.contains(&c.model) || history.iter().any(|a| a["model"] == c.model) {
             continue;

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" role="img" aria-labelledby="title">
+  <title id="title">antDev Router</title>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".6">
+      <stop stop-color="#101829"/>
+      <stop offset="1" stop-color="#102e39"/>
+    </linearGradient>
+  </defs>
+  <rect width="160" height="160" rx="36" fill="url(#bg)"/>
+  <g fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M66 80H130" stroke="#7195ac"/>
+    <path d="M66 80C100 80 82 36 113 36H130" stroke="#62e6c6"/>
+    <path d="M66 80C100 80 82 124 113 124H130" stroke="#bcabff"/>
+    <circle cx="130" cy="36" r="10" fill="#62e6c6" stroke="#62e6c6"/>
+    <circle cx="130" cy="80" r="8" fill="#112735" stroke="#7195ac"/>
+    <circle cx="130" cy="124" r="8" fill="#112735" stroke="#bcabff"/>
+    <g transform="translate(46 80) scale(.8)" stroke="#62e6c6">
+      <path d="M-7-27l-12-17h-9M7-27l12-17h9M-6-9l-21-9-5-11M6-9l21-9 5-11M-8 1h-23l-8 8M8 1h23l8 8M-5 10l-18 12-4 18M5 10l18 12 4 18"/>
+      <g fill="#62e6c6" stroke="none">
+        <circle cy="-22" r="12"/>
+        <ellipse rx="9" ry="11"/>
+        <ellipse cy="28" rx="15" ry="20"/>
+      </g>
+    </g>
+  </g>
+</svg>
