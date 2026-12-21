@@ -1,6 +1,146 @@
 use serde_json::Value;
 use std::process::Command;
 
+fn scoped(
+    dir: &std::path::Path,
+    command: &str,
+    client: &str,
+    session: &str,
+    repo: &std::path::Path,
+    task: &str,
+    role: &str,
+) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_antdev-router"));
+    cmd.current_dir(dir)
+        .arg("--db")
+        .arg(dir.join("shared.sqlite"))
+        .args([command, "--client", client, "--session", session, "--repo"])
+        .arg(repo)
+        .args(["--task", task, "--role", role]);
+    if command == "select" {
+        cmd.args([
+            "--available",
+            "gpt-5.6-luna,gpt-6-luna,gpt-6.1-terra,gpt-6.2-sol,glm-5.3-flash",
+        ]);
+    }
+    cmd
+}
+
+#[test]
+fn isolates_client_session_repository_and_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let other = d.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let a = ok(scoped(d, "select", "opencode", "s", d, "t", "commit").arg("--reserve"));
+    for (client, session, repo, task) in [
+        ("codex", "s", d, "t"),
+        ("opencode", "other", d, "t"),
+        ("opencode", "s", other.as_path(), "t"),
+        ("opencode", "s", d, "other"),
+    ] {
+        assert!(
+            ok(&mut scoped(
+                d, "status", client, session, repo, task, "commit"
+            ))
+            .as_array()
+            .unwrap()
+            .is_empty()
+        );
+        fails(
+            scoped(d, "report", client, session, repo, task, "commit").args([
+                "--token",
+                a["token"].as_str().unwrap(),
+                "--result",
+                "success",
+            ]),
+            "unknown",
+        );
+        let selection =
+            ok(scoped(d, "select", client, session, repo, task, "commit").arg("--reserve"));
+        assert_eq!(selection["attempt"], 1);
+    }
+    assert_eq!(
+        ok(&mut scoped(d, "status", "opencode", "s", d, "t", "commit"))[0]["result"],
+        "pending"
+    );
+}
+
+#[test]
+fn blocked_is_terminal_and_cannot_be_reported_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let a = ok(cli(d, "select", "blocked").arg("--reserve"));
+    finish(d, "blocked", &a, "blocked");
+    fails(&mut cli(d, "select", "blocked"), "terminal");
+    fails(
+        cli(d, "report", "blocked").args([
+            "--token",
+            a["token"].as_str().unwrap(),
+            "--result",
+            "success",
+        ]),
+        "closed",
+    );
+    assert_eq!(ok(&mut cli(d, "status", "blocked"))[0]["result"], "blocked");
+}
+
+#[test]
+fn routes_all_worker_roles_for_both_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for (client, role, profile, model) in [
+        ("opencode", "c0", "antdev-worker-c0", "glm-5.3-flash"),
+        ("opencode", "c1", "antdev-worker-c1", "gpt-6-luna"),
+        ("opencode", "c2", "antdev-worker-c2", "gpt-6.1-terra"),
+        ("opencode", "c3", "antdev-worker-c3", "gpt-6.2-sol"),
+        ("opencode", "synthesis", "antdev-synthesizer", "gpt-6.2-sol"),
+        ("codex", "c0", "antdev_worker", "gpt-5.6-luna"),
+        ("codex", "c1", "antdev_worker", "gpt-6-luna"),
+        ("codex", "c2", "antdev_worker", "gpt-6.1-terra"),
+        ("codex", "c3", "antdev_worker", "gpt-6.2-sol"),
+        ("codex", "synthesis", "antdev_synthesizer", "gpt-6.2-sol"),
+    ] {
+        let choice = ok(scoped(d, "select", client, "s", d, role, role).arg("--reserve"));
+        assert_eq!(choice["profile"], profile);
+        assert_eq!(choice["model"], model);
+        assert_eq!(choice["attempt"], 1);
+        assert_eq!(
+            ok(&mut scoped(d, "status", client, "s", d, role, role))[0]["result"],
+            "pending"
+        );
+    }
+}
+
+#[test]
+fn memory_database_allows_preview_but_rejects_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = |reserve: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_antdev-router"));
+        cmd.current_dir(dir.path()).args([
+            "--db",
+            ":memory:",
+            "select",
+            "--client",
+            "opencode",
+            "--session",
+            "s",
+            "--task",
+            "t",
+            "--role",
+            "commit",
+            "--available",
+            "gpt-6.1-terra",
+        ]);
+        if reserve {
+            cmd.arg("--reserve");
+        }
+        cmd
+    };
+    assert!(ok(&mut command(false)).get("token").is_none());
+    fails(&mut command(true), "persistent database");
+}
+
 fn cli(dir: &std::path::Path, command: &str, task: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_antdev-router"));
     cmd.current_dir(dir).args([
@@ -57,6 +197,10 @@ fn restart_and_budget() {
         assert_eq!(a["profile"], *p);
         assert_eq!(a["attempt"], i + 1);
         fails(
+            cli(d, "select", "a").args(["--reserve", "--reconciled"]),
+            if i == 2 { "budget" } else { "pending" },
+        );
+        fails(
             cli(d, "report", "a").args(["--token", "wrong", "--result", "success"]),
             "unknown",
         );
@@ -95,6 +239,15 @@ fn concurrent_reservation_and_terminal_result() {
     let status = ok(&mut cli(d, "status", "a"));
     finish(d, "a", &status[0], "success");
     fails(&mut cli(d, "select", "a"), "terminal");
+    fails(
+        cli(d, "report", "a").args([
+            "--token",
+            status[0]["token"].as_str().unwrap(),
+            "--result",
+            "success",
+        ]),
+        "closed",
+    );
 }
 
 #[test]

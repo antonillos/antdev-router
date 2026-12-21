@@ -101,6 +101,12 @@ fn run(cli: Cli) -> Result<Value> {
         }
     };
     let mut db = Connection::open(path)?;
+    if matches!(cli.command, Command::Select { reserve: true, .. }) {
+        ensure!(
+            db.path().is_some_and(|p| !p.is_empty()),
+            "reservations require a persistent database"
+        );
+    }
     init(&db)?;
     match cli.command {
         Command::Select {
