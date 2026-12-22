@@ -11,7 +11,7 @@ From a checkout with current stable Rust and a C compiler for bundled SQLite:
 antdev-router doctor
 ```
 
-The script builds from the checkout using `Cargo.lock` and installs to Cargo's bin directory (typically `~/.cargo/bin`). Add that directory to PATH in each client. Use `./install.sh --root /path/to/prefix` to install into a different prefix. Alternatively install from Git with `cargo install --git https://github.com/antonillos/antdev-router --locked`. The [skills](https://github.com/antonillos/antonillos-skills) describe the supervisor workflow. No plugin, daemon or MCP registration is required.
+The script builds from the checkout using `Cargo.lock` and installs to Cargo's bin directory (typically `~/.cargo/bin`). Add that directory to PATH in each client. Use `./install.sh --root /path/to/prefix` to install into a different prefix. Alternatively install from Git with `cargo install --git https://github.com/antonillos/antdev-router --locked`. The [skills](https://github.com/antonillos/antonillos-skills) describe the supervisor workflow. The CLI works independently. By default, `./install.sh` registers the `antdev-router` MCP entry in each installed client using the absolute binary path. It updates that entry on reinstall. Put `--no-mcp` first to skip registration and use Cargo’s native installation settings.
 
 ## Try it locally
 

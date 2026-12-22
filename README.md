@@ -26,6 +26,8 @@ From a checkout with stable Rust and a C compiler, run:
 antdev-router doctor
 ```
 
+The installer registers `antdev-router` globally in OpenCode and in the user configuration for Codex when their CLIs are available. Restart open clients to load the registration. Use `./install.sh --no-mcp` for a binary-only install.
+
 Add Cargo’s bin directory (usually `~/.cargo/bin`) to your PATH. Preview a choice using the models available to your client:
 
 ```sh
