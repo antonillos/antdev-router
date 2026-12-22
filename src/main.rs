@@ -8,11 +8,16 @@ use serde_json::{Value, json};
 use std::{env, fs, path::PathBuf};
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    about,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("ANTDEV_ROUTER_BUILD_DATE"), ")")
+)]
 struct Cli {
-    #[arg(long, global = true)]
+    /// Override the built-in routing catalog with a TOML file.
+    #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
-    #[arg(long, global = true)]
+    /// Use a specific SQLite state database.
+    #[arg(long, global = true, value_name = "PATH")]
     db: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
@@ -32,9 +37,13 @@ struct Identity {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Validate the routing catalog and SQLite support.
     Doctor,
+    /// Serve the routing tools over MCP stdio.
     Mcp,
+    /// Show the recorded attempts for a task.
     Status(Identity),
+    /// Preview or reserve a model for a task.
     Select {
         #[command(flatten)]
         scope: Identity,
@@ -45,6 +54,7 @@ enum Command {
         #[arg(long, requires = "reserve")]
         reconciled: bool,
     },
+    /// Record the outcome of a pending reservation.
     Report {
         #[command(flatten)]
         scope: Identity,

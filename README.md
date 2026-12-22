@@ -23,6 +23,8 @@ From a checkout with stable Rust and a C compiler, run:
 
 ```sh
 ./install.sh
+antdev-router --version
+antdev-router --help
 antdev-router doctor
 ```
 
