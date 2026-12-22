@@ -157,7 +157,10 @@ fn cli(dir: &std::path::Path, command: &str, task: &str) -> Command {
         "one",
     ]);
     if command == "select" {
-        cmd.args(["--available", "gpt-6.1-terra,gpt-6.2-sol,glm-5.3-flash"]);
+        cmd.args([
+            "--available",
+            "gpt-6.1-terra,gpt-6.2-sol,gpt-6-luna,glm-5.3-flash",
+        ]);
     }
     cmd
 }
@@ -189,12 +192,21 @@ fn restart_and_budget() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     assert!(ok(&mut cli(d, "select", "a")).get("token").is_none());
-    for (i, p) in ["commit-worker-terra", "commit-worker-sol", "commit-worker"]
-        .iter()
-        .enumerate()
+    for (i, p) in [
+        "commit-worker-terra",
+        "commit-worker-sol",
+        "commit-worker-luna",
+    ]
+    .iter()
+    .enumerate()
     {
         let a = ok(cli(d, "select", "a").args(["--reserve", "--reconciled"]));
         assert_eq!(a["profile"], *p);
+        if i == 2 {
+            assert_eq!(a["model"], "gpt-6-luna");
+            assert_eq!(a["effort"], "high");
+            assert_eq!(a["provider"], "github-copilot");
+        }
         assert_eq!(a["attempt"], i + 1);
         fails(
             cli(d, "select", "a").args(["--reserve", "--reconciled"]),
@@ -211,6 +223,31 @@ fn restart_and_budget() {
     }
     fails(&mut cli(d, "select", "a"), "budget");
     assert_eq!(ok(&mut cli(d, "status", "a")).as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn selects_glm_when_earlier_signers_are_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let reservation = ok(Command::new(env!("CARGO_BIN_EXE_antdev-router"))
+        .current_dir(dir.path())
+        .args([
+            "--db",
+            "state.sqlite",
+            "select",
+            "--client",
+            "opencode",
+            "--session",
+            "s",
+            "--task",
+            "t",
+            "--role",
+            "commit",
+            "--available",
+            "glm-5.3-flash",
+            "--reserve",
+        ]));
+    assert_eq!(reservation["profile"], "commit-worker");
+    assert_eq!(reservation["attempt"], 1);
 }
 
 #[test]

@@ -2,6 +2,7 @@
 choices = [
   { profile = "commit-worker-terra", model = "gpt-6.1-terra", effort = "low", provider = "github-copilot" },
   { profile = "commit-worker-sol", model = "gpt-6.2-sol", effort = "low", provider = "github-copilot" },
+  { profile = "commit-worker-luna", model = "gpt-6-luna", effort = "high", provider = "github-copilot" },
   { profile = "commit-worker", model = "glm-5.3-flash", effort = "default", provider = "github-copilot" },
 ]
 
