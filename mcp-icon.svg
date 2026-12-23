@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>antDev Router</title>
+  <g fill="none" stroke="#8B5CF6" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="11" cy="32" r="5"/>
+    <path d="M16 32h7c12 0 11-16 22-16h10m-7-7 7 7-7 7M23 32c12 0 11 16 22 16h10m-7-7 7 7-7 7"/>
+  </g>
+</svg>

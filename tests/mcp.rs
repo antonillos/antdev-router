@@ -1,3 +1,4 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -47,6 +48,22 @@ impl Server {
         );
         assert_eq!(response["result"]["protocolVersion"], "2025-11-25");
         assert!(response["result"]["capabilities"]["tools"].is_object());
+        let info = &response["result"]["serverInfo"];
+        assert_eq!(info["name"], "antdev-router");
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+        let icons = info["icons"].as_array().unwrap();
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0]["mimeType"], "image/svg+xml");
+        assert_eq!(icons[0]["sizes"], json!(["any"]));
+        let encoded = icons[0]["src"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/svg+xml;base64,")
+            .unwrap();
+        assert_eq!(
+            STANDARD.decode(encoded).unwrap(),
+            include_bytes!("../mcp-icon.svg")
+        );
         server.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         server
     }

@@ -1,10 +1,14 @@
 use crate::{Cli, open_db};
 use antdev_router::{Catalog, DEFAULT, Scope, init, parse, report, select, status};
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
-    model::{CallToolRequestParams, CallToolResponse, CallToolResult},
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, Icon, ServerCapabilities,
+        ServerConfig,
+    },
     schemars::{self, JsonSchema},
     service::RequestContext,
     tool, tool_handler, tool_router,
@@ -243,8 +247,21 @@ impl Router {
     }
 }
 
-#[tool_handler(router = self.tool_router, name = "antdev-router")]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for Router {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        info.server_info.name = env!("CARGO_PKG_NAME").into();
+        info.server_info.version = env!("CARGO_PKG_VERSION").into();
+        let icon = STANDARD.encode(include_bytes!("../mcp-icon.svg"));
+        info.server_info.icons = Some(vec![
+            Icon::new(format!("data:image/svg+xml;base64,{icon}"))
+                .with_mime_type("image/svg+xml")
+                .with_sizes(vec!["any".into()]),
+        ]);
+        info
+    }
+
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
