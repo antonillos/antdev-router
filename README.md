@@ -50,5 +50,7 @@ Configure your client to run `antdev-router mcp` over stdio. Use the same databa
 | Check the setup and available routes | `route_doctor`, `route_catalog` |
 | Preview or reserve a model and record the outcome | `route_select`, `route_report` |
 | Inspect or recover a pending attempt | `route_status`, `route_reconcile` |
+| Resume a corrected review blocker | `route_resume` |
+| Recover a verified pre-upgrade review block with explicit approval | `route_recover_legacy` |
 
 [MCP arguments, results and errors](REFERENCE.md#mcp-server) · [Tests and quality gates](REFERENCE.md#development) · [MIT license](LICENSE)

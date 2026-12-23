@@ -188,6 +188,88 @@ fn finish(dir: &std::path::Path, task: &str, a: &Value, result: &str) {
 }
 
 #[test]
+fn corrected_review_preserves_history_and_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = rusqlite::Connection::open(d.join("state.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE attempts(task TEXT, session TEXT, role TEXT, n INTEGER, model TEXT, provider TEXT,
+        token TEXT UNIQUE DEFAULT (lower(hex(randomblob(16)))), result TEXT DEFAULT 'pending',
+        PRIMARY KEY(task,n), UNIQUE(task,model));
+        INSERT INTO attempts(task,n,token,result) VALUES('legacy',1,'old','blocked');").unwrap();
+    let mut model = Value::Null;
+    for n in 1..=3 {
+        let a = ok(cli(d, "select", "review").arg("--reserve"));
+        assert_eq!(a["attempt"], n);
+        if n == 1 {
+            model = a["model"].clone();
+        }
+        assert_eq!(model, a["model"]);
+        finish(d, "review", &a, "blocked_recoverable");
+        let resume = |task| {
+            let mut cmd = cli(d, "resume", task);
+            cmd.args([
+                "--token",
+                a["token"].as_str().unwrap(),
+                "--terminated",
+                "--effects-checked",
+                "--evidence",
+                "Review refreshed",
+            ]);
+            cmd
+        };
+        fails(&mut resume("other"), "not resumable");
+        if n == 3 {
+            fails(&mut resume("review"), "budget");
+            break;
+        }
+        fails(
+            cli(d, "select", "review").args(["--reserve", "--reconciled"]),
+            "terminal",
+        );
+        let children = [0, 1].map(|_| {
+            resume("review")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        });
+        let results = children.map(|p| p.wait_with_output().unwrap());
+        assert_eq!(results.iter().filter(|o| o.status.success()).count(), 1);
+    }
+    let history = ok(&mut cli(d, "status", "review"));
+    assert_eq!(history[0]["evidence"], "Review refreshed");
+    assert_eq!(history[0]["result"], "blocked_recoverable");
+    assert_eq!(
+        db.query_row("SELECT result FROM attempts WHERE token='old'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        "blocked"
+    );
+}
+
+#[test]
+fn terminal_results_cannot_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for result in ["success", "blocked", "blocked_terminal", "timeout"] {
+        let a = ok(cli(d, "select", result).arg("--reserve"));
+        finish(d, result, &a, result);
+        fails(
+            cli(d, "resume", result).args([
+                "--token",
+                a["token"].as_str().unwrap(),
+                "--terminated",
+                "--effects-checked",
+                "--evidence",
+                "Review refreshed",
+            ]),
+            "not resumable",
+        );
+    }
+}
+
+#[test]
 fn restart_and_budget() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();

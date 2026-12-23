@@ -197,7 +197,9 @@ fn lists_tools_and_rejects_invalid_tool_arguments() {
             "route_catalog",
             "route_doctor",
             "route_reconcile",
+            "route_recover_legacy",
             "route_report",
+            "route_resume",
             "route_select",
             "route_status"
         ]
@@ -283,6 +285,176 @@ fn cli_and_mcp_share_state_after_server_restart() {
     );
 }
 
+fn legacy_db(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("old.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE attempts(task TEXT, session TEXT, role TEXT, n INTEGER, model TEXT, provider TEXT,
+        token TEXT UNIQUE DEFAULT (lower(hex(randomblob(16)))), result TEXT DEFAULT 'pending',
+        PRIMARY KEY(task,n), UNIQUE(task,model));").unwrap();
+    let session = json!(["codex", dir.canonicalize().unwrap(), "s"]).to_string();
+    for (task, n, result) in [
+        ("t", 1, "blocked"),
+        ("pending", 1, "pending"),
+        ("done", 1, "success"),
+        ("full", 1, "timeout"),
+        ("full", 2, "timeout"),
+        ("full", 3, "blocked"),
+    ] {
+        let model = if n == 1 {
+            "gpt-6.1-terra".to_owned()
+        } else {
+            format!("model-{n}")
+        };
+        db.execute(
+            "INSERT INTO attempts VALUES(?,?,'commit',?,?,'openai',?,?)",
+            rusqlite::params![
+                json!([session, task]).to_string(),
+                session,
+                n,
+                model,
+                format!("{task}-{n}"),
+                result
+            ],
+        )
+        .unwrap();
+    }
+    path
+}
+
+#[test]
+fn legacy_recovery_requires_provenance_and_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = legacy_db(dir.path());
+    let mut server = Server::start(&db);
+    let scope = scope(dir.path());
+    let args = json!({"scope":scope,"token":"t-1","approved":true,"terminated":true,"effects_checked":true,
+        "cause":"stale_review","evidence":"Verified stale review and refreshed it"});
+    error(server.tool("route_select", selection(&scope, true)));
+    for (key, value) in [
+        ("approved", json!(false)),
+        ("terminated", json!(false)),
+        ("effects_checked", json!(false)),
+        ("cause", json!("denial")),
+        ("cause", json!("cancelled")),
+        ("cause", json!("signing_failure")),
+        ("cause", json!("unknown")),
+        ("token", json!("wrong")),
+        ("evidence", json!(" ")),
+    ] {
+        let mut bad = args.clone();
+        bad[key] = value;
+        error(server.tool("route_recover_legacy", bad));
+    }
+    for (task, token) in [
+        ("other", "t-1"),
+        ("done", "done-1"),
+        ("full", "full-3"),
+        ("pending", "pending-1"),
+    ] {
+        let mut bad = args.clone();
+        bad["scope"]["task"] = json!(task);
+        bad["token"] = json!(token);
+        if task == "pending" {
+            ok(server.tool(
+                "route_report",
+                json!({"scope":bad["scope"],"token":token,"result":"blocked"}),
+            ));
+        }
+        error(server.tool("route_recover_legacy", bad));
+    }
+    assert_eq!(
+        ok(server.tool("route_recover_legacy", args.clone())),
+        json!({"recovered":true})
+    );
+    error(server.tool("route_recover_legacy", args.clone()));
+    let next = ok(server.tool("route_select", selection(&scope, true)));
+    assert_eq!(next["attempt"], 2);
+    assert_eq!(next["model"], "gpt-6.1-terra");
+    let history = ok(server.tool("route_status", json!({"scope":scope})));
+    assert_eq!(history["attempts"][0]["result"], "blocked");
+    assert_eq!(history["attempts"][0]["cause"], args["cause"]);
+    assert_eq!(history["attempts"][0]["evidence"], args["evidence"]);
+    ok(server.tool(
+        "route_report",
+        json!({"scope":scope,"token":next["token"],"result":"blocked"}),
+    ));
+    let mut new = args;
+    new["token"] = next["token"].clone();
+    error(server.tool("route_recover_legacy", new));
+}
+
+#[test]
+fn legacy_cli_recovery_is_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = legacy_db(dir.path());
+    let children = [0, 1].map(|_| {
+        Command::new(BIN)
+            .arg("--db")
+            .arg(&db)
+            .args(["recover-legacy", "--repo"])
+            .arg(dir.path())
+            .args([
+                "--client",
+                "codex",
+                "--session",
+                "s",
+                "--task",
+                "t",
+                "--role",
+                "commit",
+                "--token",
+                "t-1",
+                "--approved",
+                "--terminated",
+                "--effects-checked",
+                "--cause",
+                "missing_review",
+                "--evidence",
+                "Missing review completed",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    let outputs = children.map(|p| p.wait_with_output().unwrap());
+    assert_eq!(outputs.iter().filter(|o| o.status.success()).count(), 1);
+    let history = cli(&db, dir.path(), "status", &[]);
+    assert_eq!(history[0]["cause"], "missing_review");
+}
+
+#[test]
+fn reconcile_and_resume_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(&dir.path().join("router.sqlite"));
+    let scope = scope(dir.path());
+    let first = ok(server.tool("route_select", selection(&scope, true)));
+    let mut args = json!({"scope":scope,"token":first["token"],"terminated":true,"effects_checked":true,"result":"blocked_recoverable"});
+    ok(server.tool("route_reconcile", args.clone()));
+    args.as_object_mut().unwrap().remove("result");
+    error(server.tool("route_resume", args.clone()));
+    for (field, value) in [
+        ("terminated", json!(false)),
+        ("effects_checked", json!(false)),
+        ("evidence", json!("  ")),
+        ("token", json!("wrong")),
+    ] {
+        let mut bad = args.clone();
+        bad["evidence"] = json!("Review refreshed");
+        bad[field] = value;
+        error(server.tool("route_resume", bad));
+    }
+    args["evidence"] = json!("Review refreshed");
+    assert_eq!(
+        ok(server.tool("route_resume", args.clone())),
+        json!({"resumed":true})
+    );
+    error(server.tool("route_resume", args));
+    let next = ok(server.tool("route_select", selection(&scope, true)));
+    assert_eq!(first["model"], next["model"]);
+    assert_ne!(first["token"], next["token"]);
+}
+
 #[test]
 fn reports_each_supported_outcome() {
     let dir = tempfile::tempdir().unwrap();
@@ -290,6 +462,8 @@ fn reports_each_supported_outcome() {
     for result in [
         "success",
         "blocked",
+        "blocked_terminal",
+        "blocked_recoverable",
         "provider-error",
         "timeout",
         "unavailable",

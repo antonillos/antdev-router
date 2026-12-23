@@ -1,6 +1,8 @@
 mod mcp;
 
-use antdev_router::{DEFAULT, Scope, init, parse, report, select, status};
+use antdev_router::{
+    DEFAULT, LegacyRecovery, Scope, init, parse, recover_legacy, report, resume, select, status,
+};
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use rusqlite::Connection;
@@ -63,6 +65,36 @@ enum Command {
         #[arg(long)]
         result: String,
     },
+    /// Recover a verified pre-upgrade review block with explicit per-attempt approval.
+    RecoverLegacy {
+        #[command(flatten)]
+        scope: Identity,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        terminated: bool,
+        #[arg(long)]
+        effects_checked: bool,
+        #[arg(long)]
+        approved: bool,
+        #[arg(long,value_parser=["stale_review","missing_review"])]
+        cause: String,
+        #[arg(long)]
+        evidence: String,
+    },
+    /// Resume a corrected review blocker without reserving a launch.
+    Resume {
+        #[command(flatten)]
+        scope: Identity,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        terminated: bool,
+        #[arg(long)]
+        effects_checked: bool,
+        #[arg(long)]
+        evidence: String,
+    },
 }
 fn open_db(db: Option<PathBuf>) -> Result<Connection> {
     let path = match db {
@@ -89,9 +121,11 @@ fn open_db(db: Option<PathBuf>) -> Result<Connection> {
 fn run(cli: Cli) -> Result<Value> {
     let id = match &cli.command {
         Command::Doctor | Command::Mcp => None,
-        Command::Select { scope, .. } | Command::Report { scope, .. } | Command::Status(scope) => {
-            Some(scope)
-        }
+        Command::RecoverLegacy { scope, .. }
+        | Command::Resume { scope, .. }
+        | Command::Select { scope, .. }
+        | Command::Report { scope, .. }
+        | Command::Status(scope) => Some(scope),
     };
     let config = cli.config.map(fs::read_to_string).transpose()?;
     let catalog = parse(config.as_deref().unwrap_or(DEFAULT))?;
@@ -140,6 +174,33 @@ fn run(cli: Cli) -> Result<Value> {
         }
         Command::Status(_) => Ok(json!(status(&db, &s)?)),
         Command::Report { token, result, .. } => report(&db, &s, &token, &result),
+        Command::RecoverLegacy {
+            token,
+            terminated,
+            effects_checked,
+            approved,
+            cause,
+            evidence,
+            ..
+        } => recover_legacy(
+            &mut db,
+            &s,
+            LegacyRecovery {
+                token: &token,
+                terminated,
+                effects_checked,
+                approved,
+                cause: &cause,
+                evidence: &evidence,
+            },
+        ),
+        Command::Resume {
+            token,
+            terminated,
+            effects_checked,
+            evidence,
+            ..
+        } => resume(&mut db, &s, &token, terminated, effects_checked, &evidence),
         Command::Doctor | Command::Mcp => unreachable!(),
     }
 }

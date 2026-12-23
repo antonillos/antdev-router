@@ -1,5 +1,8 @@
 use crate::{Cli, open_db};
-use antdev_router::{Catalog, DEFAULT, Scope, init, parse, report, select, status};
+use antdev_router::{
+    Catalog, DEFAULT, LegacyRecovery, Scope, init, parse, recover_legacy, report, resume, select,
+    status,
+};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::{
@@ -81,6 +84,10 @@ struct Lookup {
 enum Outcome {
     Success,
     Blocked,
+    #[serde(rename = "blocked_terminal")]
+    BlockedTerminal,
+    #[serde(rename = "blocked_recoverable")]
+    BlockedRecoverable,
     ProviderError,
     Timeout,
     Unavailable,
@@ -92,6 +99,8 @@ impl Outcome {
         match self {
             Self::Success => "success",
             Self::Blocked => "blocked",
+            Self::BlockedTerminal => "blocked_terminal",
+            Self::BlockedRecoverable => "blocked_recoverable",
             Self::ProviderError => "provider-error",
             Self::Timeout => "timeout",
             Self::Unavailable => "unavailable",
@@ -120,6 +129,35 @@ struct Reconcile {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct Resume {
+    scope: Identity,
+    token: String,
+    terminated: bool,
+    effects_checked: bool,
+    evidence: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RecoverLegacy {
+    scope: Identity,
+    token: String,
+    terminated: bool,
+    effects_checked: bool,
+    approved: bool,
+    cause: ReviewCause,
+    evidence: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ReviewCause {
+    StaleReview,
+    MissingReview,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Empty {}
 
 struct Router {
@@ -138,7 +176,10 @@ fn reply(result: Result<Value>) -> CallToolResult {
         Err(err) => {
             let message = err.to_string();
             let code = match message.as_str() {
-                "empty task or session"
+                "invalid legacy cause"
+                | "explicit recovery approval required"
+                | "missing correction evidence"
+                | "empty task or session"
                 | "repository path must be absolute"
                 | "invalid repository path"
                 | "non UTF-8 path"
@@ -147,7 +188,7 @@ fn reply(result: Result<Value>) -> CallToolResult {
                 "unknown route" => "unknown_route",
                 "role mismatch" => "role_mismatch",
                 "launch budget exhausted" => "budget_exhausted",
-                "pending or terminal task" => "task_not_retryable",
+                "reservation not resumable" | "pending or terminal task" => "task_not_retryable",
                 "reconcile prior effects first" | "confirm termination and check effects first" => {
                     "reconciliation_required"
                 }
@@ -230,6 +271,45 @@ impl Router {
             );
             let scope = input.scope.resolve(&self.catalog)?;
             report(db, &scope, &input.token, input.result.as_str())
+        })
+    }
+
+    #[tool(
+        description = "Recover a verified pre-upgrade review block once with explicit per-attempt approval"
+    )]
+    fn route_recover_legacy(&self, Parameters(input): Parameters<RecoverLegacy>) -> CallToolResult {
+        self.with_db(|db| {
+            let scope = input.scope.resolve(&self.catalog)?;
+            recover_legacy(
+                db,
+                &scope,
+                LegacyRecovery {
+                    token: &input.token,
+                    terminated: input.terminated,
+                    effects_checked: input.effects_checked,
+                    approved: input.approved,
+                    cause: match input.cause {
+                        ReviewCause::StaleReview => "stale_review",
+                        ReviewCause::MissingReview => "missing_review",
+                    },
+                    evidence: &input.evidence,
+                },
+            )
+        })
+    }
+
+    #[tool(description = "Resume a corrected review blocker once without reserving a launch")]
+    fn route_resume(&self, Parameters(input): Parameters<Resume>) -> CallToolResult {
+        self.with_db(|db| {
+            let scope = input.scope.resolve(&self.catalog)?;
+            resume(
+                db,
+                &scope,
+                &input.token,
+                input.terminated,
+                input.effects_checked,
+                &input.evidence,
+            )
         })
     }
 
