@@ -16,7 +16,15 @@ struct Server {
 
 impl Server {
     fn start(db: &Path) -> Self {
-        let mut child = Command::new(BIN)
+        Self::start_with_config(db, None)
+    }
+
+    fn start_with_config(db: &Path, config: Option<&Path>) -> Self {
+        let mut command = Command::new(BIN);
+        if let Some(config) = config {
+            command.arg("--config").arg(config);
+        }
+        let mut child = command
             .arg("--db")
             .arg(db)
             .arg("mcp")
@@ -195,6 +203,7 @@ fn lists_tools_and_rejects_invalid_tool_arguments() {
         names,
         [
             "route_catalog",
+            "route_correct_terminal",
             "route_doctor",
             "route_plan_review_round",
             "route_reconcile",
@@ -202,7 +211,8 @@ fn lists_tools_and_rejects_invalid_tool_arguments() {
             "route_report",
             "route_resume",
             "route_select",
-            "route_status"
+            "route_status",
+            "route_terminal_correction_history"
         ]
     );
     let plan = ok(server.tool(
@@ -232,6 +242,514 @@ fn lists_tools_and_rejects_invalid_tool_arguments() {
         "route_select",
         json!({"scope": scope(dir.path()), "available": "gpt-6.1-terra"}),
     ));
+}
+
+#[test]
+fn terminal_correction_scope_paths_match_cli_and_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let other = dir.path().join("other");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "not a directory").unwrap();
+    let missing = dir.path().join("missing");
+    let db = dir.path().join("router.sqlite");
+    let mut server = Server::start(&db);
+    let canonical = repo.canonicalize().unwrap();
+    let scope = scope(&canonical);
+    let first = ok(server.tool("route_select", selection(&scope, true)));
+    let token = first["token"].as_str().unwrap();
+    ok(server.tool(
+        "route_report",
+        json!({"scope": scope, "token": token, "result": "blocked_terminal"}),
+    ));
+    let args = [
+        "--token",
+        token,
+        "--cause",
+        "erroneous_classification",
+        "--supervisor-id",
+        "7",
+        "--evidence-id",
+        "12",
+        "--approved",
+        "--terminated",
+        "--effects-checked",
+    ];
+    let input = json!({"scope": scope, "token": token, "cause": "erroneous_classification", "supervisor_id": 7, "evidence_id": 12, "approved": true, "terminated": true, "effects_checked": true});
+    let config = dir.path().join("routing.toml");
+    let scoped_output = |repo: &Path, command: &str, role: &str, extra: &[&str]| {
+        Command::new(BIN)
+            .current_dir(dir.path())
+            .arg("--db")
+            .arg(&db)
+            .args([command, "--repo"])
+            .arg(repo)
+            .args([
+                "--client",
+                "codex",
+                "--session",
+                "s",
+                "--task",
+                "t",
+                "--role",
+                role,
+            ])
+            .args(extra)
+            .args(config.exists().then_some("--config"))
+            .args(config.exists().then_some(&config))
+            .output()
+            .unwrap()
+    };
+    let cli_output =
+        |repo: &Path, command: &str, extra: &[&str]| scoped_output(repo, command, "commit", extra);
+    for path in [&file, &missing] {
+        for (command, tool, mut request, extra) in [
+            (
+                "correct-terminal",
+                "route_correct_terminal",
+                input.clone(),
+                args.as_slice(),
+            ),
+            (
+                "terminal-correction-history",
+                "route_terminal_correction_history",
+                json!({"scope": scope}),
+                &[][..],
+            ),
+        ] {
+            if path == &missing && command == "terminal-correction-history" {
+                continue;
+            }
+            request["scope"]["repo"] = json!(path);
+            let response = server.tool(tool, request);
+            assert_eq!(response["structuredContent"]["code"], "invalid_arguments");
+            assert!(!cli_output(path, command, extra).status.success());
+        }
+    }
+    let mut wrong = input.clone();
+    wrong["scope"]["repo"] = json!(other);
+    error(server.tool("route_correct_terminal", wrong));
+    assert!(
+        !cli_output(&other, "correct-terminal", &args)
+            .status
+            .success()
+    );
+    assert_eq!(
+        cli(&db, &other, "terminal-correction-history", &[]),
+        json!({"corrections": []})
+    );
+    assert_eq!(ok(server.tool("route_terminal_correction_history", json!({"scope": {"client": "codex", "session": "s", "repo": other, "task": "t", "role": "commit"}}))), json!({"corrections": []}));
+    let relative = cli_output(Path::new("repo"), "correct-terminal", &args);
+    assert!(
+        relative.status.success(),
+        "{}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&relative.stdout).unwrap();
+    assert_eq!(
+        ok(server.tool("route_correct_terminal", input.clone())),
+        receipt
+    );
+    let audit = ok(server.tool("route_terminal_correction_history", json!({"scope": scope})));
+    let relative_audit = cli_output(Path::new("repo"), "terminal-correction-history", &[]);
+    assert!(relative_audit.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&relative_audit.stdout).unwrap(),
+        audit
+    );
+    for (tool, mut request) in [
+        ("route_correct_terminal", input.clone()),
+        ("route_terminal_correction_history", json!({"scope": scope})),
+    ] {
+        request["scope"]["repo"] = json!("repo");
+        assert_eq!(
+            server.tool(tool, request)["structuredContent"]["code"],
+            "invalid_arguments"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link = dir.path().join("link");
+        symlink(&repo, &link).unwrap();
+        assert_eq!(cli(&db, &link, "correct-terminal", &args), receipt);
+        assert_eq!(cli(&db, &link, "terminal-correction-history", &[]), audit);
+        let mut linked = input.clone();
+        linked["scope"]["repo"] = json!(link);
+        assert_eq!(
+            ok(server.tool("route_correct_terminal", linked.clone())),
+            receipt
+        );
+        assert_eq!(
+            ok(server.tool(
+                "route_terminal_correction_history",
+                json!({"scope": linked["scope"]})
+            )),
+            audit
+        );
+        std::fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        assert!(
+            !cli_output(&link, "correct-terminal", &args)
+                .status
+                .success()
+        );
+        error(server.tool("route_correct_terminal", linked.clone()));
+        assert_eq!(
+            cli(&db, &link, "terminal-correction-history", &[]),
+            json!({"corrections": []})
+        );
+        assert_eq!(
+            ok(server.tool(
+                "route_terminal_correction_history",
+                json!({"scope": linked["scope"]})
+            )),
+            json!({"corrections": []})
+        );
+    }
+    let mut other_scope = scope.clone();
+    other_scope["repo"] = json!(other);
+    let reservation = ok(server.tool("route_select", selection(&other_scope, true)));
+    ok(server.tool(
+        "route_report",
+        json!({"scope": other_scope, "token": reservation["token"], "result": "blocked_terminal"}),
+    ));
+    let mut other_input = input.clone();
+    other_input["scope"] = other_scope.clone();
+    other_input["token"] = reservation["token"].clone();
+    other_input["evidence_id"] = json!(13);
+    ok(server.tool("route_correct_terminal", other_input));
+    let other_audit = ok(server.tool(
+        "route_terminal_correction_history",
+        json!({"scope": other_scope}),
+    ));
+    assert_eq!(other_audit["corrections"][0]["evidence_id"], 13);
+    assert_ne!(audit, other_audit);
+    drop(server);
+    let mut catalog: toml::Value = toml::from_str(antdev_router::DEFAULT).unwrap();
+    catalog["codex"].as_table_mut().unwrap().remove("commit");
+    std::fs::write(&config, toml::to_string(&catalog).unwrap()).unwrap();
+    let mut server = Server::start_with_config(&db, Some(&config));
+    let audit_tool = "route_terminal_correction_history";
+    let audit_command = "terminal-correction-history";
+    assert_eq!(ok(server.tool(audit_tool, json!({"scope": scope}))), audit);
+    assert_eq!(
+        server.tool("route_correct_terminal", input.clone())["structuredContent"]["code"],
+        "unknown_route"
+    );
+    assert_eq!(
+        server.tool("route_select", selection(&scope, true))["structuredContent"]["code"],
+        "unknown_route"
+    );
+    assert!(
+        !cli_output(&canonical, "correct-terminal", &args)
+            .status
+            .success()
+    );
+    let archived = dir.path().join("archived");
+    std::fs::rename(&repo, &archived).unwrap();
+    drop(server);
+    let mut server = Server::start_with_config(&db, Some(&config));
+    let exact = ["--exact-repo"];
+    let exact_request = json!({"scope": scope, "exact_repo": true});
+    let assert_cli_audit = |extra: &[&str], expected: &Value| {
+        let output = cli_output(&canonical, audit_command, extra);
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            *expected
+        );
+    };
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(other.canonicalize().unwrap(), &canonical).unwrap();
+        assert_cli_audit(&[], &other_audit);
+        assert_eq!(
+            ok(server.tool(audit_tool, json!({"scope": scope, "exact_repo": false}))),
+            other_audit
+        );
+        assert_cli_audit(&exact, &audit);
+        assert_eq!(ok(server.tool(audit_tool, exact_request.clone())), audit);
+        std::fs::remove_file(&canonical).unwrap();
+    }
+    std::fs::write(&canonical, "not a directory").unwrap();
+    assert!(!cli_output(&canonical, audit_command, &[]).status.success());
+    assert_eq!(
+        server.tool(audit_tool, json!({"scope": scope}))["structuredContent"]["code"],
+        "invalid_arguments"
+    );
+    assert_cli_audit(&exact, &audit);
+    assert_eq!(ok(server.tool(audit_tool, exact_request.clone())), audit);
+    std::fs::remove_file(&canonical).unwrap();
+    let mut relative = exact_request.clone();
+    relative["scope"]["repo"] = json!("archived");
+    assert!(
+        !cli_output(Path::new("archived"), audit_command, &exact)
+            .status
+            .success()
+    );
+    assert_eq!(
+        server.tool(audit_tool, relative)["structuredContent"]["code"],
+        "invalid_arguments"
+    );
+    for remove in [false, true] {
+        if remove {
+            std::fs::remove_dir(&archived).unwrap();
+        }
+        assert_eq!(ok(server.tool(audit_tool, json!({"scope": scope}))), audit);
+        assert_cli_audit(&[], &audit);
+        assert_cli_audit(&exact, &audit);
+        assert_eq!(ok(server.tool(audit_tool, exact_request.clone())), audit);
+    }
+    assert!(
+        !cli_output(Path::new("repo"), audit_command, &[])
+            .status
+            .success()
+    );
+    for (field, value) in [
+        ("repo", json!(archived)),
+        ("repo", json!(format!("{}/", canonical.display()))),
+        ("client", json!("opencode")),
+        ("task", json!("other")),
+        ("session", json!("other")),
+    ] {
+        let mut wrong = scope.clone();
+        wrong[field] = value;
+        assert_eq!(
+            ok(server.tool(audit_tool, json!({"scope": wrong, "exact_repo": true}))),
+            json!({"corrections": []})
+        );
+    }
+    let mut wrong = scope.clone();
+    wrong["role"] = json!("c3");
+    assert_eq!(
+        server.tool(audit_tool, json!({"scope": wrong, "exact_repo": true}))["structuredContent"]["code"],
+        "role_mismatch"
+    );
+    let output = scoped_output(&canonical, audit_command, "c3", &exact);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("role mismatch"));
+}
+
+#[test]
+fn terminal_correction_reuses_single_model_c3_within_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scope = scope(dir.path());
+    scope["client"] = json!("opencode");
+    scope["role"] = json!("c3");
+    let mut server = Server::start(&dir.path().join("router.sqlite"));
+    let reserve = selection(&scope, true);
+    let status = json!({"scope": scope});
+    for n in 1..=3 {
+        let attempt = ok(server.tool("route_select", reserve.clone()));
+        assert_eq!(attempt["attempt"], n);
+        assert_eq!(attempt["model"], "gpt-6.2-sol");
+        ok(server.tool(
+            "route_report",
+            json!({"scope": scope, "token": attempt["token"], "result": "blocked_terminal"}),
+        ));
+        let before = ok(server.tool("route_status", status.clone()));
+        let mut reconciled = reserve.clone();
+        reconciled["reconciled"] = json!(true);
+        error(server.tool("route_select", reconciled));
+        let correction = server.tool(
+            "route_correct_terminal",
+            json!({"scope": scope, "token": attempt["token"], "cause": "erroneous_classification",
+                "supervisor_id": 7, "evidence_id": n, "approved": true, "terminated": true, "effects_checked": true}),
+        );
+        if n < 3 {
+            assert_eq!(ok(correction), json!({"corrected": true, "attempt": n}));
+        } else {
+            error(correction);
+            error(server.tool("route_select", reserve.clone()));
+        }
+        assert_eq!(ok(server.tool("route_status", status.clone())), before);
+    }
+}
+
+#[test]
+fn terminal_correction_cli_mcp_restart_and_race() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let db = repo.join("router.sqlite");
+    let scope = scope(repo);
+    let status_args = json!({"scope": scope});
+    let mut server = Server::start(&db);
+    let first = ok(server.tool("route_select", selection(&scope, true)));
+    let token = first["token"].as_str().unwrap();
+    ok(server.tool(
+        "route_report",
+        json!({"scope": scope, "token": token, "result": "blocked_terminal"}),
+    ));
+    let before = ok(server.tool("route_status", status_args.clone()));
+    let audit_tool = "route_terminal_correction_history";
+    let audit_command = "terminal-correction-history";
+    let empty = json!({"corrections": []});
+    assert_eq!(ok(server.tool(audit_tool, status_args.clone())), empty);
+    assert_eq!(cli(&db, repo, audit_command, &[]), empty);
+    error(server.tool("route_select", selection(&scope, true)));
+    let input = json!({"scope": scope, "token": token, "cause": "erroneous_classification",
+        "supervisor_id": 7, "evidence_id": 12, "approved": true, "terminated": true, "effects_checked": true});
+    for (key, value) in [
+        ("approved", json!(false)),
+        ("terminated", json!(false)),
+        ("effects_checked", json!(false)),
+        ("cause", json!("denial")),
+        ("cause", json!("cancellation")),
+        ("cause", json!("signing_failure")),
+        ("cause", json!("permission_change")),
+        ("evidence_id", json!(0)),
+        ("token", json!("wrong")),
+    ] {
+        let mut bad = input.clone();
+        bad[key] = value;
+        let result = server.tool("route_correct_terminal", bad);
+        assert!(!result.to_string().contains(token));
+        error(result);
+    }
+    for (key, value) in [
+        ("client", "opencode"),
+        ("session", "wrong"),
+        ("role", "c3"),
+        ("task", "wrong"),
+    ] {
+        let mut bad = input.clone();
+        bad["scope"][key] = json!(value);
+        error(server.tool("route_correct_terminal", bad));
+    }
+    let args = [
+        "--token",
+        token,
+        "--cause",
+        "erroneous_classification",
+        "--supervisor-id",
+        "7",
+        "--evidence-id",
+        "12",
+        "--approved",
+        "--terminated",
+        "--effects-checked",
+    ];
+    let id = server.begin(
+        "tools/call",
+        tool_params("route_correct_terminal", input.clone()),
+    );
+    let receipt = cli(&db, repo, "correct-terminal", &args);
+    assert_eq!(receipt, json!({"corrected": true, "attempt": 1}));
+    assert_eq!(ok(server.receive(id)["result"].clone()), receipt);
+    let raw_audit = server.tool(audit_tool, status_args.clone());
+    assert!(!raw_audit.to_string().contains(token));
+    let audit = ok(raw_audit);
+    let timestamp = audit["corrections"][0]["recorded_at"].as_str().unwrap();
+    assert_eq!(timestamp.len(), 19);
+    assert_eq!(
+        audit,
+        json!({"corrections": [{"attempt": 1, "cause": "erroneous_classification",
+            "recorded_at": timestamp, "supervisor_id": 7, "evidence_id": 12}]})
+    );
+    assert_eq!(cli(&db, repo, audit_command, &[]), audit);
+    let other_repo = tempfile::tempdir().unwrap();
+    for (key, value) in [
+        ("client", json!("opencode")),
+        ("session", json!("other-session")),
+        ("repo", json!(other_repo.path())),
+        ("task", json!("other-task")),
+    ] {
+        let mut other = status_args.clone();
+        other["scope"][key] = value;
+        assert_eq!(ok(server.tool(audit_tool, other)), empty);
+    }
+    let mut wrong_role = status_args.clone();
+    wrong_role["scope"]["role"] = json!("c3");
+    let rejected = server.tool(audit_tool, wrong_role);
+    error(rejected.clone());
+    assert_eq!(rejected["structuredContent"]["code"], "role_mismatch");
+    assert!(!rejected.to_string().contains(token));
+    assert_eq!(ok(server.tool("route_status", status_args.clone())), before);
+    drop(server);
+    let mut server = Server::start(&db);
+    assert_eq!(
+        ok(server.tool("route_correct_terminal", input.clone())),
+        receipt
+    );
+    let mut conflict = input.clone();
+    conflict["evidence_id"] = json!(13);
+    assert_eq!(
+        server.tool("route_correct_terminal", conflict)["structuredContent"]["code"],
+        "correction_conflict"
+    );
+    let second = ok(server.tool("route_select", selection(&scope, true)));
+    assert_eq!(second["attempt"], 2);
+    assert_eq!(second["model"], first["model"]);
+    assert_eq!(
+        ok(server.tool("route_correct_terminal", input.clone())),
+        receipt
+    );
+    let mut conflict = input.clone();
+    conflict["evidence_id"] = json!(13);
+    assert_eq!(
+        server.tool("route_correct_terminal", conflict)["structuredContent"]["code"],
+        "correction_conflict"
+    );
+    ok(server.tool(
+        "route_report",
+        json!({"scope": scope, "token": second["token"], "result": "timeout"}),
+    ));
+    let mut retry = selection(&scope, true);
+    retry["available"] = json!(["gpt-6.1-terra", "gpt-6.2-sol", "gpt-5.6-luna"]);
+    retry["reconciled"] = json!(true);
+    let third = ok(server.tool("route_select", retry));
+    assert_eq!(third["attempt"], 3);
+    assert_ne!(third["model"], first["model"]);
+    let exhausted = ok(server.tool("route_status", status_args.clone()));
+    drop(server);
+    let mut server = Server::start(&db);
+    assert_eq!(cli(&db, repo, "correct-terminal", &args), receipt);
+    assert_eq!(ok(server.tool(audit_tool, status_args.clone())), audit);
+    assert_eq!(cli(&db, repo, audit_command, &[]), audit);
+    let mut wrong_role = input.clone();
+    wrong_role["scope"]["role"] = json!("c3");
+    error(server.tool("route_correct_terminal", wrong_role));
+    assert_eq!(
+        ok(server.tool("route_correct_terminal", input.clone())),
+        receipt
+    );
+    let mut conflict = input;
+    conflict["supervisor_id"] = json!(8);
+    let rejected = server.tool("route_correct_terminal", conflict);
+    assert_eq!(rejected["structuredContent"]["code"], "correction_conflict");
+    assert!(!rejected.to_string().contains(token));
+    assert_eq!(
+        ok(server.tool("route_status", status_args.clone())),
+        exhausted
+    );
+    assert_eq!(
+        ok(server.tool("route_status", status_args))["attempts"][0],
+        before["attempts"][0]
+    );
+    let db = rusqlite::Connection::open(db).unwrap();
+    let recorded = db
+        .query_row(
+            "SELECT cause,supervisor_id,evidence_id FROM terminal_corrections",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, u32>(2)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(recorded, ("erroneous_classification".into(), 7, 12));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM terminal_corrections", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -471,6 +989,26 @@ fn reconcile_and_resume_review() {
     let next = ok(server.tool("route_select", selection(&scope, true)));
     assert_eq!(first["model"], next["model"]);
     assert_ne!(first["token"], next["token"]);
+}
+
+#[test]
+fn storage_errors_are_redacted_from_mcp_responses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("router.sqlite");
+    let mut server = Server::start(&path);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("DROP TABLE terminal_corrections").unwrap();
+
+    let result = server.tool(
+        "route_terminal_correction_history",
+        json!({"scope": scope(dir.path())}),
+    );
+    error(result.clone());
+    assert_eq!(
+        result["structuredContent"],
+        json!({"code": "storage_error", "message": "Router state operation failed"})
+    );
+    assert!(!result.to_string().contains("terminal_corrections"));
 }
 
 #[test]

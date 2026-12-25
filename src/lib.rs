@@ -1,5 +1,5 @@
 use anyhow::{Result, bail, ensure};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -64,44 +64,72 @@ impl Scope {
 pub fn init(db: &Connection) -> Result<()> {
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     let tx = rusqlite::Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    initialize_schema(&tx)?;
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS by_session ON attempts(session);")?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn initialize_schema(tx: &Connection) -> Result<()> {
+    if has_legacy_schema(tx)? {
+        migrate_legacy_schema(tx)
+    } else {
+        create_schema(tx)
+    }
+}
+
+fn has_legacy_schema(tx: &Connection) -> Result<bool> {
     // Only the original schema proves that a blocked result predates the upgrade.
-    let legacy: bool = tx.query_row(
+    Ok(tx.query_row(
         "SELECT count(*)=8 AND group_concat(name, ',')='task,session,role,n,model,provider,token,result'
          AND EXISTS (SELECT 1 FROM pragma_index_list('attempts') AS idx WHERE origin='u'
             AND (SELECT group_concat(name, ',') FROM pragma_index_info(idx.name))='task,model')
          FROM pragma_table_info('attempts')",
         [],
         |row| row.get(0),
-    )?;
-    if legacy {
-        tx.execute_batch("ALTER TABLE attempts RENAME TO legacy_attempts")?;
-    }
+    )?)
+}
+
+fn migrate_legacy_schema(tx: &Connection) -> Result<()> {
+    tx.execute_batch("ALTER TABLE attempts RENAME TO legacy_attempts")?;
+    create_schema(tx)?;
     tx.execute_batch(
+        "INSERT INTO legacy_blocks(token)
+        SELECT token FROM legacy_attempts WHERE result='blocked' AND trim(token)<>'';
+        INSERT INTO attempts(task,session,role,n,model,provider,token,result)
+        SELECT task,session,role,n,model,provider,token,result FROM legacy_attempts;
+        DROP TABLE legacy_attempts;",
+    )?;
+    Ok(())
+}
+
+fn create_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
         "CREATE TABLE IF NOT EXISTS legacy_blocks (
             token TEXT PRIMARY KEY NOT NULL, cause TEXT, evidence TEXT);
         CREATE TABLE IF NOT EXISTS attempts (
         task TEXT, session TEXT, role TEXT, n INTEGER, model TEXT, provider TEXT,
         token TEXT UNIQUE DEFAULT (lower(hex(randomblob(16)))), result TEXT DEFAULT 'pending',
-        evidence TEXT, PRIMARY KEY(task,n));",
+        evidence TEXT, PRIMARY KEY(task,n));
+        CREATE TABLE IF NOT EXISTS terminal_corrections (
+            task TEXT NOT NULL, n INTEGER NOT NULL,
+            cause TEXT NOT NULL CHECK(cause='erroneous_classification'),
+            supervisor_id INTEGER NOT NULL, evidence_id INTEGER NOT NULL,
+            recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(task,n));",
     )?;
-    if legacy {
-        tx.execute_batch(
-            "INSERT INTO legacy_blocks(token)
-            SELECT token FROM legacy_attempts WHERE result='blocked' AND trim(token)<>'';
-            INSERT INTO attempts(task,session,role,n,model,provider,token,result)
-            SELECT task,session,role,n,model,provider,token,result FROM legacy_attempts;
-            DROP TABLE legacy_attempts;",
-        )?;
-    }
-    tx.execute_batch("CREATE INDEX IF NOT EXISTS by_session ON attempts(session);")?;
-    tx.commit()?;
     Ok(())
 }
 
 pub fn status(db: &Connection, s: &Scope) -> Result<Vec<Value>> {
+    history(db, s, false)
+}
+
+fn history(db: &Connection, s: &Scope, include_corrections: bool) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
-        "SELECT n,role,model,token,result,coalesce(a.evidence,b.evidence),b.cause,b.token IS NOT NULL
-         FROM attempts a LEFT JOIN legacy_blocks b USING(token) WHERE task=? ORDER BY n",
+        "SELECT a.n,role,model,token,result,coalesce(a.evidence,b.evidence),b.cause,b.token IS NOT NULL,
+           EXISTS(SELECT 1 FROM terminal_corrections c WHERE c.task=a.task AND c.n=a.n)
+         FROM attempts a LEFT JOIN legacy_blocks b USING(token) WHERE a.task=? ORDER BY a.n",
     )?;
     let rows = stmt.query_map([s.key()], |r| {
         let mut item = json!({"attempt":r.get::<_,i64>(0)?,"role":r.get::<_,String>(1)?,"model":r.get::<_,String>(2)?,"token":r.get::<_,String>(3)?,"result":r.get::<_,String>(4)?});
@@ -114,9 +142,36 @@ pub fn status(db: &Connection, s: &Scope) -> Result<Vec<Value>> {
                 item["cause"] = json!(cause);
             }
         }
+        if include_corrections && r.get::<_,bool>(8)? {
+            item["terminal_correction"] = json!(true);
+        }
         Ok(item)
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Read correction attestations for one exact task scope, without private evidence or tokens.
+pub fn terminal_correction_history(db: &Connection, s: &Scope) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT a.role,a.n,c.cause,c.recorded_at,c.supervisor_id,c.evidence_id
+         FROM attempts a LEFT JOIN terminal_corrections c ON c.task=a.task AND c.n=a.n
+         WHERE a.task=? AND a.session=? ORDER BY a.n",
+    )?;
+    let mut rows = stmt.query(params![s.key(), s.session_key()])?;
+    let mut history = Vec::new();
+    while let Some(row) = rows.next()? {
+        ensure!(row.get::<_, String>(0)? == s.role, "role mismatch");
+        if let Some(cause) = row.get::<_, Option<String>>(2)? {
+            history.push(json!({
+                "attempt": row.get::<_, i64>(1)?,
+                "cause": cause,
+                "recorded_at": row.get::<_, String>(3)?,
+                "supervisor_id": row.get::<_, u32>(4)?,
+                "evidence_id": row.get::<_, u32>(5)?,
+            }));
+        }
+    }
+    Ok(history)
 }
 
 pub fn resume(
@@ -202,6 +257,89 @@ pub fn recover_legacy(db: &mut Connection, s: &Scope, input: LegacyRecovery<'_>)
     Ok(json!({"recovered":true}))
 }
 
+/// Attest to a per-attempt decision made and checked by the trusted supervisor.
+/// The IDs refer to records maintained outside the router, not authenticated identities.
+/// The evidence record must contain the explicit user approval for this exact attempt.
+pub struct TerminalCorrection<'a> {
+    pub token: &'a str,
+    pub cause: &'a str,
+    pub supervisor_id: std::num::NonZeroU32,
+    pub evidence_id: std::num::NonZeroU32,
+    pub approved: bool,
+    pub terminated: bool,
+    pub effects_checked: bool,
+}
+
+pub fn correct_terminal(
+    db: &mut Connection,
+    s: &Scope,
+    input: TerminalCorrection<'_>,
+) -> Result<Value> {
+    ensure!(input.approved, "explicit recovery approval required");
+    ensure!(
+        input.terminated && input.effects_checked,
+        "confirm termination and check effects first"
+    );
+    ensure!(
+        input.cause == "erroneous_classification",
+        "invalid terminal correction cause"
+    );
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let key = s.key();
+    let (n, eligible): (i64, bool) = tx
+        .query_row(
+            "SELECT n, result='blocked_terminal' AND evidence IS NULL FROM attempts
+             WHERE task=? AND session=? AND role=? AND token=?",
+            params![key, s.session_key(), s.role, input.token],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("reservation not resumable"))?;
+    let receipt = json!({"corrected": true, "attempt": n});
+    let attribution = (input.supervisor_id.get(), input.evidence_id.get());
+    let recorded: Option<(String, u32, u32)> = tx
+        .query_row(
+            "SELECT cause,supervisor_id,evidence_id FROM terminal_corrections WHERE task=? AND n=?",
+            params![key, n],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((cause, supervisor_id, evidence_id)) = recorded {
+        ensure!(
+            cause == input.cause && (supervisor_id, evidence_id) == attribution,
+            "conflicting terminal correction"
+        );
+        return Ok(receipt);
+    }
+
+    let history = history(&tx, s, true)?;
+    ensure!(history.len() < 3, "launch budget exhausted");
+    let (last, prior) = history
+        .split_last()
+        .ok_or_else(|| anyhow::anyhow!("reservation not resumable"))?;
+    ensure!(
+        eligible
+            && n == i64::try_from(history.len())?
+            && last["attempt"] == n
+            && prior.iter().all(|a| a["role"] == s.role && retryable(a)),
+        "reservation not resumable"
+    );
+    tx.execute(
+        "INSERT INTO terminal_corrections(task,n,cause,supervisor_id,evidence_id) VALUES(?,?,?,?,?)",
+        params![key, n, input.cause, attribution.0, attribution.1],
+    )?;
+    tx.commit()?;
+    Ok(receipt)
+}
+
+fn terminal_corrected(a: &Value) -> bool {
+    a["result"] == "blocked_terminal" && a["terminal_correction"] == true
+}
+
+fn retryable(a: &Value) -> bool {
+    resumed(a) || technical(a) || terminal_corrected(a)
+}
+
 fn technical(a: &Value) -> bool {
     matches!(
         a["result"].as_str(),
@@ -226,20 +364,71 @@ pub fn select(
     reconciled: bool,
 ) -> Result<Value> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let history = status(&tx, s)?;
+    let history = history(&tx, s, true)?;
+    ensure_selection_retryable(&history, s, reserve, reconciled)?;
+    let c = eligible_choice(&tx, s, route, available, &history)?;
+    let out = selection_receipt(&tx, s, c, history.len(), reserve)?;
+    tx.commit()?;
+    Ok(out)
+}
+
+fn selection_receipt(
+    tx: &Connection,
+    s: &Scope,
+    c: &Choice,
+    prior_attempts: usize,
+    reserve: bool,
+) -> Result<Value> {
+    let n = i64::try_from(prior_attempts)? + 1;
+    let mut out = serde_json::to_value(c)?;
+    out["attempt"] = json!(n);
+    if reserve {
+        let token: String = tx.query_row(
+            "INSERT INTO attempts(task,session,role,n,model,provider)
+            VALUES(?,?,?,?,?,?) RETURNING token",
+            params![s.key(), s.session_key(), s.role, n, c.model, c.provider],
+            |r| r.get(0),
+        )?;
+        out["token"] = json!(token);
+    }
+    Ok(out)
+}
+
+fn ensure_selection_retryable(
+    history: &[Value],
+    s: &Scope,
+    reserve: bool,
+    reconciled: bool,
+) -> Result<()> {
     ensure!(history.len() < 3, "launch budget exhausted");
-    for a in &history {
+    for a in history {
         ensure!(a["role"] == s.role, "role mismatch");
-        ensure!(resumed(a) || technical(a), "pending or terminal task");
+        ensure!(retryable(a), "pending or terminal task");
     }
     ensure!(
-        !reserve || history.is_empty() || reconciled || history.last().is_some_and(resumed),
+        !reserve
+            || history.is_empty()
+            || reconciled
+            || history
+                .last()
+                .is_some_and(|a| resumed(a) || terminal_corrected(a)),
         "reconcile prior effects first"
     );
-    let n = i64::try_from(history.len())? + 1;
+    Ok(())
+}
+
+fn eligible_choice<'a>(
+    tx: &Connection,
+    s: &Scope,
+    route: &'a Route,
+    available: &[String],
+    history: &[Value],
+) -> Result<&'a Choice> {
     for c in &route.choices {
         if !available.contains(&c.model)
-            || history.iter().any(|a| !resumed(a) && a["model"] == c.model)
+            || history
+                .iter()
+                .any(|a| technical(a) && a["model"] == c.model)
         {
             continue;
         }
@@ -250,19 +439,7 @@ pub fn select(
         if blocked {
             continue;
         }
-        let mut out = serde_json::to_value(c)?;
-        out["attempt"] = json!(n);
-        if reserve {
-            let token: String = tx.query_row(
-                "INSERT INTO attempts(task,session,role,n,model,provider)
-                VALUES(?,?,?,?,?,?) RETURNING token",
-                params![s.key(), s.session_key(), s.role, n, c.model, c.provider],
-                |r| r.get(0),
-            )?;
-            out["token"] = json!(token);
-        }
-        tx.commit()?;
-        return Ok(out);
+        return Ok(c);
     }
     bail!("no eligible model")
 }

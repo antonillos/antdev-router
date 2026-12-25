@@ -61,6 +61,30 @@ antdev-router --db "$db" recover-legacy "${scope[@]}" --token "$token" \
 
 The router checks migration provenance, original scope, latest token, remaining budget, true flags, allowed cause and nonblank evidence. It cannot authenticate approval or verify the supervisor's factual claims from a historical `blocked` result. Recovery atomically records `cause` and `evidence` once, preserving the original result. Proceed directly to normal select and reserve without resume or a new task. The same eligible model may return. All launch counts, technical exclusions and permission boundaries remain in force.
 
+### Correct an erroneous terminal classification
+
+Use this operation only where the governing workflow explicitly permits it. The trusted supervisor must verify the original user authorization and that the exact action was not denied, cancelled, or blocked by a genuine signing failure. Confirm worker termination and reconcile external effects. Obtain a new explicit user dialog approval for correcting this specific attempt, with its scope and evidence. Stop if any fact is uncertain. Permission changes and newly granted permissions are not classification corrections.
+
+```bash
+antdev-router --db "$db" correct-terminal "${scope[@]}" --token "$token" \
+  --cause erroneous_classification --supervisor-id 7 --evidence-id 12 \
+  --approved --terminated --effects-checked
+```
+
+Both IDs are nonzero 32-bit unsigned references to private supervisor records, not permission grants or authenticated identities. The `evidence_id`, interpreted under `supervisor_id`, must identify a private record containing the explicit user approval for this exact correction attempt. It is an opaque reference, not the approval itself. Keep the supporting evidence outside the router; do not include tokens, prompts, or other sensitive data in identifiers or evidence. By submitting the three flags the supervisor asserts these checks passed. The router cannot independently verify the original event, approval, identity, termination, side effects, or truth of the attestation. It cannot protect against direct database writes or a caller falsely asserting approval.
+
+For a new correction, only the latest matching `blocked_terminal` reservation can be corrected, before the third reservation. The transaction appends a separate event with cause, time and attribution. It changes neither the original attempt nor status output, fabricates no provider error, consumes no launch, and does not reserve one. Selection remains separate and still applies the original scope, remaining reservation budget, model exclusions and quarantines. A corrected terminal attempt does not exclude its model; a genuine technical failure on any attempt still does. An identical request for the exact original scope, role and token replays the same receipt across processes, even after later reservations exhaust the budget. That replay still requires the current catalog to contain the original client/role route and the supplied repository path to resolve to the same canonical existing directory as the original scope; CLI and MCP validate these conditions before replay. Replay does not reauthorize an action, create an event, or reserve a launch. Conflicting attribution or evidence is rejected without changing state. The receipt never includes the private token. Do not create a new task to work around a rejection.
+
+The migration adds an empty event table transactionally and infers no provenance from old rows. Existing commands and status payloads retain their shape. The operation is available starting in 0.2.0. Deploy correction-aware binaries together and detect support through `correct-terminal --help` or MCP `tools/list`. Older binaries do not recognize the operation and still treat an original terminal result as terminal when selecting; this is not protection from older or third-party direct database writers. The new operation does not change external routing or permission policy.
+
+### Read terminal correction history
+
+Run `antdev-router --db "$db" terminal-correction-history "${scope[@]}"` or call `route_terminal_correction_history` with the same scope. Use the exact original client, canonical repository, session, task and role. Both interfaces return `{"corrections": [...]}` ordered by attempt; each entry contains `attempt`, `cause`, `recorded_at` (UTC, `YYYY-MM-DD HH:MM:SS`), `supervisor_id` and `evidence_id`. A scope with no corrections returns an empty array; a role mismatch for an existing task is rejected. The history is append-only through the router and remains readable after restarts, later reservations, receipt replay and removal of the role from the routing catalog. It does not include reservation tokens, original evidence, or private records, and does not change `status`. Scope matching is not caller authentication; restrict database and MCP access to trusted callers. Audit entries are supervisor attestations, not independently authenticated approvals.
+
+For durable audit reads, supply the original canonical absolute path (`--repo` in the CLI, `scope.repo` in MCP) and enable `--exact-repo` in the CLI or top-level `"exact_repo": true` in MCP. Exact mode uses the supplied path verbatim, without checking existence or type, normalizing it, or following symlinks. Use the stored identity, not an archive path, relative path, or symlink alias. Unlike correction replay, exact historical reads do not require a current catalog route or an existing checkout, so the original path can still identify history after the repository is moved or deleted and the role is retired. Exact mode neither authenticates the caller nor modifies routing state, and does not expose reservation tokens.
+
+Without exact mode, history still resolves existing directory aliases; if canonicalization reports a missing path, history uses the supplied absolute path verbatim.
+
 ## MCP server
 
 Launch the stdio server with `antdev-router mcp`. The client sends MCP requests on stdin and reads protocol messages on stdout. Tool results use `structuredContent`. The server does not launch or monitor workers.
@@ -73,7 +97,7 @@ All scoped tools take this `scope` object:
 {"client":"codex","session":"demo","repo":"/absolute/checkout","task":"work-1","role":"c2"}
 ```
 
-The repository must be an existing absolute directory. The server canonicalizes it. The task and session IDs must be nonempty and contain no secrets.
+MCP requires an absolute repository path. The CLI accepts relative repository paths (including its default `.`), resolved from its working directory. Existing paths used for terminal correction or default history lookup must resolve to a directory and are canonicalized as usual. Canonicalization does not protect against untrusted symlinks or later filesystem changes. Only history accepts a missing path as described above; active routing and correction validation are unchanged. The task and session IDs must be nonempty and contain no secrets.
 
 | Tool | Arguments | Structured result |
 | --- | --- | --- |
@@ -82,6 +106,8 @@ The repository must be an existing absolute directory. The server canonicalizes 
 | `route_status` | `scope` | `{"attempts":[...]}` in attempt order. Entries contain `attempt`, `role`, `model`, `token` and `result`. |
 | `route_reconcile` | `scope`, `token`, `result`, `terminated: true`, `effects_checked: true` | `{"result":"provider-error"}` for a confirmed provider failure |
 | `route_recover_legacy` | Original `scope`, `token`, `terminated: true`, `effects_checked: true`, `approved: true`, `cause` (`stale_review` or `missing_review`), nonblank `evidence` string | `{"recovered":true}` |
+| `route_correct_terminal` | Original `scope`, `token`, `cause: "erroneous_classification"`, nonzero unsigned 32-bit `supervisor_id` and `evidence_id`, and `approved: true`, `terminated: true`, `effects_checked: true` | `{"corrected":true,"attempt":1}` for attempt 1 |
+| `route_terminal_correction_history` | Original `scope`, optional `exact_repo` (default `false`) | `{"corrections": [...]}` with scoped correction attestations, or an empty array |
 | `route_resume` | Original `scope`, `token`, `terminated: true`, `effects_checked: true`, nonblank `evidence` string | `{"resumed":true}` |
 | `route_catalog` | `{}` | `{"catalog":{...}}` with clients, roles and ordered choices |
 | `route_doctor` | `{}` | `version`, `clients` and `storage: "ok"` |
@@ -100,7 +126,7 @@ The default catalog returns:
 
 Call again with `reserve: true` before launch. Report each reservation once with its token. Valid results are `success`, `blocked`, `blocked_terminal`, `blocked_recoverable`, `provider-error`, `timeout`, `unavailable` and `rate-limit`. After a supervisor restart, use status to recover a pending token. Reconcile only after confirming worker termination and checking external effects. Reconciliation records an outcome for the existing attempt. It never resets the attempt budget or creates a new reservation. After a confirmed technical result and reconciliation of prior effects, use `reserve: true` and `reconciled: true` to reserve a retry.
 
-Tool failures set `isError: true` with `structuredContent` containing a stable `code` and a human-readable `message`. Codes are `invalid_arguments`, `unknown_tool`, `unknown_route`, `role_mismatch`, `budget_exhausted`, `task_not_retryable`, `reconciliation_required`, `reservation_not_pending`, `no_eligible_model` and `storage_error`. Protocol errors use normal MCP JSON-RPC errors.
+Tool failures set `isError: true` with `structuredContent` containing a stable `code` and a human-readable `message`. Codes are `invalid_arguments`, `unknown_tool`, `unknown_route`, `role_mismatch`, `budget_exhausted`, `task_not_retryable`, `reconciliation_required`, `reservation_not_pending`, `correction_conflict`, `no_eligible_model` and `storage_error`. Protocol errors use normal MCP JSON-RPC errors.
 
 ## Development
 

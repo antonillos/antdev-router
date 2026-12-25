@@ -1,6 +1,20 @@
 use serde_json::Value;
 use std::process::Command;
 
+#[test]
+fn doctor_validates_the_builtin_catalog_without_opening_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("attempts.sqlite");
+    let result = ok(Command::new(env!("CARGO_BIN_EXE_antdev-router"))
+        .current_dir(dir.path())
+        .arg("--db")
+        .arg(&db)
+        .arg("doctor"));
+    assert_eq!(result["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(result["clients"], serde_json::json!(["codex", "opencode"]));
+    assert!(!db.exists());
+}
+
 fn scoped(
     dir: &std::path::Path,
     command: &str,
@@ -33,6 +47,18 @@ fn isolates_client_session_repository_and_task() {
     let other = d.join("other");
     std::fs::create_dir(&other).unwrap();
     let a = ok(scoped(d, "select", "opencode", "s", d, "t", "commit").arg("--reserve"));
+    fails(
+        &mut scoped(
+            d,
+            "terminal-correction-history",
+            "opencode",
+            "s",
+            d,
+            "t",
+            "c3",
+        ),
+        "role mismatch",
+    );
     for (client, session, repo, task) in [
         ("codex", "s", d, "t"),
         ("opencode", "other", d, "t"),
@@ -185,6 +211,198 @@ fn finish(dir: &std::path::Path, task: &str, a: &Value, result: &str) {
         "--result",
         result,
     ]));
+}
+
+fn correction(dir: &std::path::Path, task: &str, attempt: &Value) -> Command {
+    let mut command = cli(dir, "correct-terminal", task);
+    command.args([
+        "--token",
+        attempt["token"].as_str().unwrap(),
+        "--cause",
+        "erroneous_classification",
+        "--supervisor-id",
+        "4",
+        "--evidence-id",
+        "5",
+        "--approved",
+        "--terminated",
+        "--effects-checked",
+    ]);
+    command
+}
+
+#[test]
+fn terminal_correction_additive_migration_and_reservation_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let old = ok(cli(d, "select", "old-terminal").arg("--reserve"));
+    finish(d, "old-terminal", &old, "blocked_terminal");
+    let before = ok(&mut cli(d, "status", "old-terminal"));
+    let db = rusqlite::Connection::open(d.join("state.sqlite")).unwrap();
+    db.execute_batch("DROP TABLE terminal_corrections;")
+        .unwrap();
+    assert_eq!(
+        ok(cli(d, "terminal-correction-history", "old-terminal")
+            .arg("--repo")
+            .arg(d)),
+        serde_json::json!({"corrections": []})
+    );
+    assert_eq!(ok(&mut cli(d, "status", "old-terminal")), before);
+    fails(&mut cli(d, "select", "old-terminal"), "terminal");
+    let blocked = ok(cli(d, "select", "old-blocked").arg("--reserve"));
+    finish(d, "old-blocked", &blocked, "blocked");
+    fails(&mut correction(d, "old-blocked", &blocked), "not resumable");
+    let receipt = ok(&mut correction(d, "old-terminal", &old));
+    let second = ok(cli(d, "select", "old-terminal").arg("--reserve"));
+    assert_eq!(second["attempt"], 2);
+    assert_eq!(ok(&mut correction(d, "old-terminal", &old)), receipt);
+    finish(d, "old-terminal", &second, "timeout");
+    let third = ok(cli(d, "select", "old-terminal").args(["--reserve", "--reconciled"]));
+    assert_eq!(third["attempt"], 3);
+    assert_eq!(second["model"], old["model"]);
+    assert_ne!(third["model"], old["model"]);
+    assert_eq!(ok(&mut correction(d, "old-terminal", &old)), receipt);
+    finish(d, "old-terminal", &third, "blocked_terminal");
+    fails(
+        &mut correction(d, "old-terminal", &third),
+        "budget exhausted",
+    );
+    assert_eq!(ok(&mut cli(d, "status", "old-terminal"))[0], before[0]);
+}
+
+#[test]
+fn correction_history_prepare_failure_is_reported_without_mutating_attempts() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    antdev_router::init(&db).unwrap();
+    let scope = antdev_router::Scope {
+        client: "opencode".into(),
+        session: "session".into(),
+        task: "task".into(),
+        role: "commit".into(),
+        repo: "repo".into(),
+    };
+    db.execute_batch("DROP TABLE terminal_corrections").unwrap();
+    let error = antdev_router::terminal_correction_history(&db, &scope).unwrap_err();
+    assert!(error.to_string().contains("no such table"));
+    let attempts: i64 = db
+        .query_row("SELECT count(*) FROM attempts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(attempts, 0);
+    antdev_router::init(&db).unwrap();
+    assert!(
+        antdev_router::terminal_correction_history(&db, &scope)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn reservation_insert_failure_rolls_back_after_terminal_correction() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let first = ok(cli(d, "select", "insert-failure").arg("--reserve"));
+    finish(d, "insert-failure", &first, "blocked_terminal");
+    ok(&mut correction(d, "insert-failure", &first));
+    let before = ok(&mut cli(d, "status", "insert-failure"));
+    let history_before = ok(&mut cli(d, "terminal-correction-history", "insert-failure"));
+    let db = rusqlite::Connection::open(d.join("state.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE insert_audit(value INTEGER);
+        CREATE TRIGGER reject_reservation AFTER INSERT ON attempts BEGIN
+        INSERT INTO insert_audit VALUES(1);
+        SELECT RAISE(ABORT, 'reservation rejected'); END;",
+    )
+    .unwrap();
+    let output = cli(d, "select", "insert-failure")
+        .arg("--reserve")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("reservation rejected"));
+    assert!(!error.contains(first["token"].as_str().unwrap()));
+    let audit: i64 = db
+        .query_row("SELECT count(*) FROM insert_audit", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(audit, 0);
+    assert_eq!(ok(&mut cli(d, "status", "insert-failure")), before);
+    assert_eq!(
+        ok(&mut cli(d, "terminal-correction-history", "insert-failure")),
+        history_before
+    );
+    assert!(
+        !history_before
+            .to_string()
+            .contains(first["token"].as_str().unwrap())
+    );
+    db.execute_batch("DROP TRIGGER reject_reservation").unwrap();
+    let second = ok(cli(d, "select", "insert-failure").arg("--reserve"));
+    assert_eq!(second["attempt"], 2);
+}
+
+#[test]
+fn failed_legacy_migration_rolls_back_schema_and_data() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE attempts(task TEXT, session TEXT, role TEXT, n INTEGER, model TEXT, provider TEXT,
+        token TEXT UNIQUE, result TEXT, PRIMARY KEY(task,n), UNIQUE(task,model));
+        CREATE TABLE legacy_blocks(token TEXT PRIMARY KEY NOT NULL, cause TEXT, evidence TEXT);
+        INSERT INTO attempts VALUES('task','session','role',1,'model','provider','duplicate','blocked');
+        INSERT INTO legacy_blocks(token) VALUES('duplicate');").unwrap();
+
+    assert!(antdev_router::init(&db).is_err());
+    let result: String = db
+        .query_row(
+            "SELECT result FROM attempts WHERE token='duplicate'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(result, "blocked");
+    let renamed: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='legacy_attempts'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(renamed, 0);
+    let corrections: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name='terminal_corrections'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(corrections, 0);
+}
+
+#[test]
+fn terminal_correction_and_reserve_serialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let task = "correction-race";
+    let first = ok(cli(d, "select", task).arg("--reserve"));
+    finish(d, task, &first, "blocked_terminal");
+    let barrier = std::sync::Barrier::new(2);
+    let selection = std::thread::scope(|scope| {
+        let reserve = scope.spawn(|| {
+            barrier.wait();
+            cli(d, "select", task).arg("--reserve").output().unwrap()
+        });
+        barrier.wait();
+        assert_eq!(ok(&mut correction(d, task, &first))["attempt"], 1);
+        reserve.join().unwrap()
+    });
+    let second = if selection.status.success() {
+        serde_json::from_slice(&selection.stdout).unwrap()
+    } else {
+        assert!(String::from_utf8_lossy(&selection.stderr).contains("pending or terminal task"));
+        ok(cli(d, "select", task).arg("--reserve"))
+    };
+    assert_eq!(second["attempt"], 2);
+    assert_eq!(ok(&mut correction(d, task, &first))["attempt"], 1);
+    assert_eq!(ok(&mut cli(d, "status", task)).as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -373,6 +591,13 @@ fn concurrent_reservation_and_terminal_result() {
 fn quarantine_and_provider_limit() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
+    let corrected = ok(cli(d, "select", "corrected").arg("--reserve"));
+    finish(d, "corrected", &corrected, "blocked_terminal");
+    ok(&mut correction(d, "corrected", &corrected));
+    assert_eq!(
+        ok(&mut cli(d, "select", "corrected"))["model"],
+        corrected["model"]
+    );
     for task in ["one", "two"] {
         let a = ok(cli(d, "select", task).arg("--reserve"));
         finish(d, task, &a, "timeout");
@@ -386,6 +611,17 @@ fn quarantine_and_provider_limit() {
         finish(d, "three", &a, "rate-limit");
     }
     fails(&mut cli(d, "select", "four"), "no eligible");
+    fails(
+        cli(d, "select", "corrected").arg("--reserve"),
+        "no eligible",
+    );
+    assert_eq!(
+        ok(&mut cli(d, "status", "corrected"))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

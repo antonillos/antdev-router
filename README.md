@@ -52,5 +52,7 @@ Configure your client to run `antdev-router mcp` over stdio. Use the same databa
 | Inspect or recover a pending attempt | `route_status`, `route_reconcile` |
 | Resume a corrected review blocker | `route_resume` |
 | Recover a verified pre-upgrade review block with explicit approval | `route_recover_legacy` |
+| Record a trusted supervisor's per-attempt terminal classification correction | `route_correct_terminal` |
+| Read scoped terminal correction attestations without tokens or private evidence | `route_terminal_correction_history` |
 
 [MCP arguments, results and errors](REFERENCE.md#mcp-server) · [Tests and quality gates](REFERENCE.md#development) · [MIT license](LICENSE)

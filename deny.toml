@@ -1,8 +1,8 @@
 [bans]
 multiple-versions = "deny"
 skip = [
-    { crate = "windows-link@=0.2.1", reason = "Required by windows-sys 0.61 while Tokio also uses the 0.101 Windows stack" },
-    { crate = "windows-sys@=0.61.2", reason = "Required by dependencies including tempfile and mio while Clap also uses 0.101" },
+    { crate = "windows-link@0.2.1", reason = "Required by windows-sys 0.61 while Tokio also uses the 0.101 Windows stack" },
+    { crate = "windows-sys@0.61.2", reason = "Required by dependencies including tempfile and mio while Clap also uses 0.101" },
 ]
 
 [sources]

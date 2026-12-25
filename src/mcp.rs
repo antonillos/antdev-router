@@ -1,10 +1,10 @@
 use crate::{
-    Cli, open_db,
+    Cli, history_repo, open_db,
     review_plan::{self, ReviewRound},
 };
 use antdev_router::{
-    Catalog, DEFAULT, LegacyRecovery, Scope, init, parse, recover_legacy, report, resume, select,
-    status,
+    Catalog, DEFAULT, LegacyRecovery, Scope, TerminalCorrection, correct_terminal, init, parse,
+    recover_legacy, report, resume, select, status, terminal_correction_history,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -52,6 +52,20 @@ impl Identity {
             .canonicalize()
             .context("invalid repository path")?;
         ensure!(repo.is_dir(), "invalid repository path");
+        self.into_scope(repo)
+    }
+
+    fn resolve_history(self, exact_repo: bool) -> Result<Scope> {
+        ensure!(
+            !self.session.trim().is_empty() && !self.task.trim().is_empty(),
+            "empty task or session"
+        );
+        ensure!(self.repo.is_absolute(), "repository path must be absolute");
+        let repo = history_repo(&self.repo, exact_repo)?;
+        self.into_scope(repo)
+    }
+
+    fn into_scope(self, repo: PathBuf) -> Result<Scope> {
         Ok(Scope {
             client: self.client,
             session: self.session,
@@ -80,6 +94,15 @@ struct Selection {
 #[serde(deny_unknown_fields)]
 struct Lookup {
     scope: Identity,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HistoryLookup {
+    scope: Identity,
+    /// Use the original canonical absolute repository path verbatim.
+    #[serde(default)]
+    exact_repo: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -161,6 +184,19 @@ enum ReviewCause {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct CorrectTerminal {
+    scope: Identity,
+    token: String,
+    cause: String,
+    supervisor_id: std::num::NonZeroU32,
+    evidence_id: std::num::NonZeroU32,
+    approved: bool,
+    terminated: bool,
+    effects_checked: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct Empty {}
 
 struct Router {
@@ -178,30 +214,48 @@ fn reply(result: Result<Value>) -> CallToolResult {
         Ok(value) => CallToolResult::structured(value),
         Err(err) => {
             let message = err.to_string();
-            let code = match message.as_str() {
-                "invalid legacy cause"
-                | "explicit recovery approval required"
-                | "missing correction evidence"
-                | "empty task or session"
-                | "repository path must be absolute"
-                | "invalid repository path"
-                | "non UTF-8 path"
-                | "available must contain nonempty model IDs"
-                | "reconciled requires reserve" => "invalid_arguments",
-                "unknown route" => "unknown_route",
-                "role mismatch" => "role_mismatch",
-                "launch budget exhausted" => "budget_exhausted",
-                "reservation not resumable" | "pending or terminal task" => "task_not_retryable",
-                "reconcile prior effects first" | "confirm termination and check effects first" => {
-                    "reconciliation_required"
-                }
-                "unknown or closed reservation" => "reservation_not_pending",
-                "no eligible model" => "no_eligible_model",
-                _ => return error("storage_error", "Router state operation failed"),
+            let Some(code) = public_error_code(&message) else {
+                return error("storage_error", "Router state operation failed");
             };
             error(code, &message)
         }
     }
+}
+
+fn public_error_code(message: &str) -> Option<&'static str> {
+    const INVALID_ARGUMENTS: &[&str] = &[
+        "invalid legacy cause",
+        "invalid terminal correction cause",
+        "explicit recovery approval required",
+        "missing correction evidence",
+        "empty task or session",
+        "repository path must be absolute",
+        "invalid repository path",
+        "non UTF-8 path",
+        "available must contain nonempty model IDs",
+        "reconciled requires reserve",
+    ];
+    const PUBLIC_ERRORS: &[(&str, &str)] = &[
+        ("unknown route", "unknown_route"),
+        ("role mismatch", "role_mismatch"),
+        ("launch budget exhausted", "budget_exhausted"),
+        ("reservation not resumable", "task_not_retryable"),
+        ("pending or terminal task", "task_not_retryable"),
+        ("reconcile prior effects first", "reconciliation_required"),
+        (
+            "confirm termination and check effects first",
+            "reconciliation_required",
+        ),
+        ("unknown or closed reservation", "reservation_not_pending"),
+        ("conflicting terminal correction", "correction_conflict"),
+        ("no eligible model", "no_eligible_model"),
+    ];
+    if INVALID_ARGUMENTS.contains(&message) {
+        return Some("invalid_arguments");
+    }
+    PUBLIC_ERRORS
+        .iter()
+        .find_map(|&(text, code)| (text == message).then_some(code))
 }
 
 impl Router {
@@ -261,6 +315,19 @@ impl Router {
         })
     }
 
+    #[tool(
+        description = "Read terminal correction attestations for one task without private evidence or tokens"
+    )]
+    fn route_terminal_correction_history(
+        &self,
+        Parameters(input): Parameters<HistoryLookup>,
+    ) -> CallToolResult {
+        self.with_db(|db| {
+            let scope = input.scope.resolve_history(input.exact_repo)?;
+            Ok(json!({"corrections": terminal_correction_history(db, &scope)?}))
+        })
+    }
+
     #[tool(description = "Read the ordered attempts for a task")]
     fn route_status(&self, Parameters(input): Parameters<Lookup>) -> CallToolResult {
         self.with_db(|db| {
@@ -307,6 +374,31 @@ impl Router {
                         ReviewCause::MissingReview => "missing_review",
                     },
                     evidence: &input.evidence,
+                },
+            )
+        })
+    }
+
+    #[tool(
+        description = "Record a trusted supervisor's per-attempt correction without reserving a launch"
+    )]
+    fn route_correct_terminal(
+        &self,
+        Parameters(input): Parameters<CorrectTerminal>,
+    ) -> CallToolResult {
+        self.with_db(|db| {
+            let scope = input.scope.resolve(&self.catalog)?;
+            correct_terminal(
+                db,
+                &scope,
+                TerminalCorrection {
+                    token: &input.token,
+                    cause: &input.cause,
+                    supervisor_id: input.supervisor_id,
+                    evidence_id: input.evidence_id,
+                    approved: input.approved,
+                    terminated: input.terminated,
+                    effects_checked: input.effects_checked,
                 },
             )
         })

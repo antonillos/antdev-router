@@ -2,13 +2,18 @@ mod mcp;
 mod review_plan;
 
 use antdev_router::{
-    DEFAULT, LegacyRecovery, Scope, init, parse, recover_legacy, report, resume, select, status,
+    Catalog, DEFAULT, LegacyRecovery, Scope, TerminalCorrection, correct_terminal, init, parse,
+    recover_legacy, report, resume, select, status, terminal_correction_history,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 #[derive(Parser)]
 #[command(
@@ -46,6 +51,14 @@ enum Command {
     Mcp,
     /// Show the recorded attempts for a task.
     Status(Identity),
+    /// Show terminal correction attestations for one task without private evidence or tokens.
+    TerminalCorrectionHistory {
+        #[command(flatten)]
+        scope: Identity,
+        /// Use the original canonical absolute repository path verbatim.
+        #[arg(long)]
+        exact_repo: bool,
+    },
     /// Preview or reserve a model for a task.
     Select {
         #[command(flatten)]
@@ -82,6 +95,25 @@ enum Command {
         cause: String,
         #[arg(long)]
         evidence: String,
+    },
+    /// Record a trusted supervisor's per-attempt correction without reserving a launch.
+    CorrectTerminal {
+        #[command(flatten)]
+        scope: Identity,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        cause: String,
+        #[arg(long)]
+        supervisor_id: std::num::NonZeroU32,
+        #[arg(long)]
+        evidence_id: std::num::NonZeroU32,
+        #[arg(long)]
+        approved: bool,
+        #[arg(long)]
+        terminated: bool,
+        #[arg(long)]
+        effects_checked: bool,
     },
     /// Resume a corrected review blocker without reserving a launch.
     Resume {
@@ -120,47 +152,94 @@ fn open_db(db: Option<PathBuf>) -> Result<Connection> {
 }
 
 fn run(cli: Cli) -> Result<Value> {
-    let id = match &cli.command {
-        Command::Doctor | Command::Mcp => None,
-        Command::RecoverLegacy { scope, .. }
-        | Command::Resume { scope, .. }
-        | Command::Select { scope, .. }
-        | Command::Report { scope, .. }
-        | Command::Status(scope) => Some(scope),
-    };
     let config = cli.config.map(fs::read_to_string).transpose()?;
     let catalog = parse(config.as_deref().unwrap_or(DEFAULT))?;
-    let Some(id) = id else {
-        init(&Connection::open_in_memory()?)?;
-        return Ok(
-            json!({"version":env!("CARGO_PKG_VERSION"),"clients":catalog.keys().collect::<Vec<_>>()}),
-        );
+    let Some(id) = cli.command.identity() else {
+        return doctor(&catalog);
     };
+    let s = resolve_scope(id, &cli.command, &catalog)?;
+    let mut db = open_command_db(cli.db, &cli.command)?;
+    dispatch(cli.command, &mut db, &s, &catalog)
+}
+
+fn doctor(catalog: &Catalog) -> Result<Value> {
+    init(&Connection::open_in_memory()?)?;
+    Ok(json!({"version":env!("CARGO_PKG_VERSION"),"clients":catalog.keys().collect::<Vec<_>>()}))
+}
+
+impl Command {
+    fn identity(&self) -> Option<&Identity> {
+        match self {
+            Self::Doctor | Self::Mcp => None,
+            Self::CorrectTerminal { scope, .. }
+            | Self::RecoverLegacy { scope, .. }
+            | Self::Resume { scope, .. }
+            | Self::Select { scope, .. }
+            | Self::Report { scope, .. }
+            | Self::Status(scope)
+            | Self::TerminalCorrectionHistory { scope, .. } => Some(scope),
+        }
+    }
+}
+
+fn history_repo(repo: &Path, exact_repo: bool) -> Result<PathBuf> {
+    if exact_repo {
+        ensure!(repo.is_absolute(), "repository path must be absolute");
+        return Ok(repo.to_owned());
+    }
+    match repo.canonicalize() {
+        Ok(path) if path.is_dir() => Ok(path),
+        Err(err) if err.kind() == ErrorKind::NotFound && repo.is_absolute() => {
+            // Use the supplied spelling as the stored identity, not a normalized guess.
+            Ok(repo.to_owned())
+        }
+        _ => anyhow::bail!("invalid repository path"),
+    }
+}
+
+fn resolve_scope(id: &Identity, command: &Command, catalog: &Catalog) -> Result<Scope> {
     ensure!(
         !id.task.trim().is_empty() && !id.session.trim().is_empty(),
         "empty task or session"
     );
+    let repo = if let Command::TerminalCorrectionHistory { exact_repo, .. } = command {
+        history_repo(&id.repo, *exact_repo)?
+    } else {
+        id.repo.canonicalize()?
+    };
     let s = Scope {
-        repo: id
-            .repo
-            .canonicalize()?
-            .to_str()
-            .context("non UTF-8 path")?
-            .to_owned(),
+        repo: repo.to_str().context("non UTF-8 path")?.to_owned(),
         client: id.client.clone(),
         role: id.role.clone(),
         task: id.task.clone(),
         session: id.session.clone(),
     };
-    let mut db = open_db(cli.db)?;
-    if matches!(cli.command, Command::Select { reserve: true, .. }) {
+    if matches!(command, Command::CorrectTerminal { .. }) {
+        ensure!(
+            catalog
+                .get(&s.client)
+                .is_some_and(|roles| roles.contains_key(&s.role)),
+            "unknown route"
+        );
+        ensure!(repo.is_dir(), "invalid repository path");
+    }
+    Ok(s)
+}
+
+fn open_command_db(path: Option<PathBuf>, command: &Command) -> Result<Connection> {
+    let db = open_db(path)?;
+    if matches!(command, Command::Select { reserve: true, .. }) {
         ensure!(
             db.path().is_some_and(|p| !p.is_empty()),
             "reservations require a persistent database"
         );
     }
     init(&db)?;
-    match cli.command {
+    Ok(db)
+}
+
+fn dispatch(command: Command, db: &mut Connection, s: &Scope, catalog: &Catalog) -> Result<Value> {
+    match command {
         Command::Select {
             available,
             reserve,
@@ -171,10 +250,23 @@ fn run(cli: Cli) -> Result<Value> {
                 .get(&s.client)
                 .and_then(|roles| roles.get(&s.role))
                 .context("unknown route")?;
-            select(&mut db, &s, route, &available, reserve, reconciled)
+            select(db, s, route, &available, reserve, reconciled)
         }
-        Command::Status(_) => Ok(json!(status(&db, &s)?)),
-        Command::Report { token, result, .. } => report(&db, &s, &token, &result),
+        Command::Status(_) => Ok(json!(status(db, s)?)),
+        Command::TerminalCorrectionHistory { .. } => {
+            Ok(json!({"corrections": terminal_correction_history(db, s)?}))
+        }
+        Command::Doctor | Command::Mcp => unreachable!(),
+        command @ (Command::Report { .. }
+        | Command::RecoverLegacy { .. }
+        | Command::CorrectTerminal { .. }
+        | Command::Resume { .. }) => dispatch_outcome(command, db, s),
+    }
+}
+
+fn dispatch_outcome(command: Command, db: &mut Connection, s: &Scope) -> Result<Value> {
+    match command {
+        Command::Report { token, result, .. } => report(db, s, &token, &result),
         Command::RecoverLegacy {
             token,
             terminated,
@@ -184,8 +276,8 @@ fn run(cli: Cli) -> Result<Value> {
             evidence,
             ..
         } => recover_legacy(
-            &mut db,
-            &s,
+            db,
+            s,
             LegacyRecovery {
                 token: &token,
                 terminated,
@@ -195,14 +287,36 @@ fn run(cli: Cli) -> Result<Value> {
                 evidence: &evidence,
             },
         ),
+        Command::CorrectTerminal {
+            token,
+            cause,
+            supervisor_id,
+            evidence_id,
+            approved,
+            terminated,
+            effects_checked,
+            ..
+        } => correct_terminal(
+            db,
+            s,
+            TerminalCorrection {
+                token: &token,
+                cause: &cause,
+                supervisor_id,
+                evidence_id,
+                approved,
+                terminated,
+                effects_checked,
+            },
+        ),
         Command::Resume {
             token,
             terminated,
             effects_checked,
             evidence,
             ..
-        } => resume(&mut db, &s, &token, terminated, effects_checked, &evidence),
-        Command::Doctor | Command::Mcp => unreachable!(),
+        } => resume(db, s, &token, terminated, effects_checked, &evidence),
+        _ => unreachable!(),
     }
 }
 fn main() {
