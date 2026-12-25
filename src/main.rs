@@ -1,4 +1,5 @@
 mod mcp;
+mod review_plan;
 
 use antdev_router::{
     DEFAULT, LegacyRecovery, Scope, init, parse, recover_legacy, report, resume, select, status,

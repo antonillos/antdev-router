@@ -1,4 +1,7 @@
-use crate::{Cli, open_db};
+use crate::{
+    Cli, open_db,
+    review_plan::{self, ReviewRound},
+};
 use antdev_router::{
     Catalog, DEFAULT, LegacyRecovery, Scope, init, parse, recover_legacy, report, resume, select,
     status,
@@ -214,6 +217,17 @@ impl Router {
 
 #[tool_router]
 impl Router {
+    #[tool(description = "Plan assignments for a review round without reserving workers")]
+    fn route_plan_review_round(
+        &self,
+        Parameters(input): Parameters<ReviewRound>,
+    ) -> CallToolResult {
+        match review_plan::plan(input) {
+            Ok(assignments) => CallToolResult::structured(json!({"assignments": assignments})),
+            Err(err) => error("invalid_arguments", &err.to_string()),
+        }
+    }
+
     #[tool(description = "Preview an eligible model or atomically reserve one launch")]
     fn route_select(&self, Parameters(input): Parameters<Selection>) -> CallToolResult {
         self.with_db(|db| {

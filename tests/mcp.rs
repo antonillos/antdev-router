@@ -196,6 +196,7 @@ fn lists_tools_and_rejects_invalid_tool_arguments() {
         [
             "route_catalog",
             "route_doctor",
+            "route_plan_review_round",
             "route_reconcile",
             "route_recover_legacy",
             "route_report",
@@ -204,6 +205,23 @@ fn lists_tools_and_rejects_invalid_tool_arguments() {
             "route_status"
         ]
     );
+    let plan = ok(server.tool(
+        "route_plan_review_round",
+        json!({
+            "max_parallel": 2,
+            "findings": [
+                {"id":"a","complexity":"c2","paths":["a"],"depends_on":[]},
+                {"id":"b","complexity":"c1","paths":["b"],"depends_on":[]}
+            ]
+        }),
+    ));
+    assert_eq!(plan["assignments"].as_array().unwrap().len(), 2);
+    error(server.tool(
+        "route_plan_review_round",
+        json!({
+            "max_parallel": 0, "findings": []
+        }),
+    ));
     ok(server.tool("route_catalog", json!({})));
     ok(server.tool("route_doctor", json!({})));
     error(server.tool(
