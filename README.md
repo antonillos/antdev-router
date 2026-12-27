@@ -14,7 +14,7 @@
   <a href="#mcp-server">MCP server</a> ·
   <a href="config/routing.toml">Model catalog</a> ·
   <a href="REFERENCE.md">Reference</a> ·
-  <a href="https://github.com/antonillos/antonillos-skills">antDev skills</a>
+  <a href="https://github.com/antonillos/antdev">antDev skills</a>
 </p>
 
 ## Quick start
