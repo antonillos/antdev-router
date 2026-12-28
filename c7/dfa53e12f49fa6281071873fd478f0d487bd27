@@ -1,0 +1,32 @@
+Cargo.lock
+  h_b22ae856ec9caf 57
+Cargo.toml
+  h_b22ae856ec9caf 3
+README.md
+  h_b22ae856ec9caf 55-56
+REFERENCE.md
+  h_b22ae856ec9caf 64-87,100,109-110,129
+deny.toml
+  h_b22ae856ec9caf 4-5
+src/lib.rs
+  h_b22ae856ec9caf 2,67-81,83,90-95,97-107,113-119,125-128,130-132,145-147,153-176,260-342,367-402,404,406,409-414,417-426,429-431,442
+src/main.rs
+  h_b22ae856ec9caf 5-6,12-16,54-61,99-117,157-158,160-200,205-209,211,217-231,238-242,253-257,259-269,279-280,290-311,318-319
+src/mcp.rs
+  h_b22ae856ec9caf 2,6-7,55-68,99-107,185-197,217-218,225-260,318-330,382-406
+tests/mcp.rs
+  h_b22ae856ec9caf 19-27,206,214-215,247-754,994-1013
+tests/recovery.rs
+  h_b22ae856ec9caf 4-17,50-61,216-407,594-600,614-624
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "c7dfa53e12f49fa6281071873fd478f0d487bd27",
+  "prompts": {},
+  "humans": {
+    "h_b22ae856ec9caf": {
+      "author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
