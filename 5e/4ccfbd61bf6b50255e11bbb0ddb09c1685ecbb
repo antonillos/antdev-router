@@ -1,0 +1,19 @@
+tests/recovery.rs
+  s_f225abeaf379f9::t_1b5a8b970ac6f7 2,5-12,17,36,46,128-133,159,185,202,545-560,565-681,759
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "5e4ccfbd61bf6b50255e11bbb0ddb09c1685ecbb",
+  "prompts": {},
+  "sessions": {
+    "s_f225abeaf379f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c714-89e4-7312-bc2c-cf7cb11f1061",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
