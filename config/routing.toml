@@ -1,40 +1,57 @@
 [opencode.commit]
+strategy = "priority"
 choices = [
   { profile = "commit-worker-terra", model = "gpt-6.1-terra", effort = "low", provider = "github-copilot" },
   { profile = "commit-worker-sol", model = "gpt-6.2-sol", effort = "low", provider = "github-copilot" },
   { profile = "commit-worker-luna", model = "gpt-6-luna", effort = "high", provider = "github-copilot" },
-  { profile = "commit-worker", model = "glm-5.3-flash", effort = "default", provider = "github-copilot" },
+  { profile = "commit-worker", model = "inditex/KAIA/glm-5.3-flash", effort = "default", provider = "github-copilot" },
 ]
 
 [opencode.c0]
+strategy = "priority"
 choices = [
-  { profile = "antdev-worker-c0", model = "glm-5.3-flash", effort = "default", provider = "github-copilot" },
+  { profile = "antdev-worker-c0", model = "inditex/KAIA/glm-5.3-flash", effort = "default", provider = "github-copilot" },
+  { profile = "antdev-worker-c0-deepseek", model = "inditex/KAIA/deepseek-v4.1-flash", effort = "default", provider = "github-copilot" },
+  { profile = "antdev-worker-c0-mai", model = "mai-code-2-flash", effort = "default", provider = "github-copilot" },
   { profile = "antdev-worker-c1", model = "gpt-6-luna", effort = "high", provider = "github-copilot" },
   { profile = "antdev-worker-c2", model = "gpt-6.1-terra", effort = "low", provider = "github-copilot" },
   { profile = "antdev-worker-c3", model = "gpt-6.2-sol", effort = "low", provider = "github-copilot" },
 ]
 
 [opencode.c1]
+strategy = "priority"
 choices = [
   { profile = "antdev-worker-c1", model = "gpt-6-luna", effort = "high", provider = "github-copilot" },
+  { profile = "antdev-worker-c1-haiku", model = "claude-haiku-5.5", effort = "default", provider = "github-copilot" },
+  { profile = "antdev-worker-c1-hydrogen", model = "gemini-4-hydrogen", effort = "default", provider = "github-copilot" },
   { profile = "antdev-worker-c2", model = "gpt-6.1-terra", effort = "low", provider = "github-copilot" },
   { profile = "antdev-worker-c3", model = "gpt-6.2-sol", effort = "low", provider = "github-copilot" },
 ]
 
 [opencode.c2]
+strategy = "priority"
 choices = [
   { profile = "antdev-worker-c2", model = "gpt-6.1-terra", effort = "low", provider = "github-copilot" },
+  { profile = "antdev-worker-c2-kimi", model = "kimi-k3.1-pro", effort = "default", provider = "github-copilot" },
+  { profile = "antdev-worker-c2-mai", model = "mai-code-2", effort = "default", provider = "github-copilot" },
+  { profile = "antdev-worker-c2-neon", model = "gemini-4-neon", effort = "default", provider = "github-copilot" },
   { profile = "antdev-worker-c3", model = "gpt-6.2-sol", effort = "low", provider = "github-copilot" },
 ]
 
 [opencode.c3]
+strategy = "priority"
 choices = [
   { profile = "antdev-worker-c3", model = "gpt-6.2-sol", effort = "low", provider = "github-copilot" },
+  { profile = "antdev-worker-c3-sonnet", model = "claude-sonnet-5.5", effort = "default", provider = "github-copilot" },
+  { profile = "antdev-worker-c3-opus", model = "claude-opus-5.5", effort = "default", provider = "github-copilot" },
+  { profile = "antdev-worker-c3-helium", model = "gemini-helium", effort = "default", provider = "github-copilot" },
 ]
 
 [opencode.synthesis]
+strategy = "priority"
 choices = [
   { profile = "antdev-synthesizer", model = "gpt-6.2-sol", effort = "low", provider = "github-copilot" },
+  { profile = "antdev-synthesizer-helium", model = "gemini-helium", effort = "default", provider = "github-copilot" },
 ]
 
 [codex.commit]

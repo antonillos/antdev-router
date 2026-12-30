@@ -20,11 +20,20 @@ impl Server {
     }
 
     fn start_with_config(db: &Path, config: Option<&Path>) -> Self {
+        Self::start_configured(db, config, None)
+    }
+
+    fn start_configured(db: &Path, config: Option<&Path>, env_config: Option<&Path>) -> Self {
         let mut command = Command::new(BIN);
+        command.env_remove("ANTDEV_ROUTER_CONFIG");
+        if let Some(config) = env_config {
+            command.env("ANTDEV_ROUTER_CONFIG", config);
+        }
         if let Some(config) = config {
             command.arg("--config").arg(config);
         }
         let mut child = command
+            .env("XDG_CONFIG_HOME", db.parent().unwrap())
             .arg("--db")
             .arg(db)
             .arg("mcp")
@@ -242,6 +251,130 @@ fn lists_tools_and_rejects_invalid_tool_arguments() {
         "route_select",
         json!({"scope": scope(dir.path()), "available": "gpt-6.1-terra"}),
     ));
+}
+
+#[test]
+fn catalog_and_selection_reload_exact_openchamber_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state.sqlite");
+    let settings = dir.path().join("openchamber");
+    std::fs::create_dir(&settings).unwrap();
+    let settings = settings.join("settings.json");
+    let mut server = Server::start(&db);
+    let read_catalog = || {
+        let output = Command::new(BIN)
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env_remove("ANTDEV_ROUTER_CONFIG")
+            .arg("catalog")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let scope = json!({
+        "client": "opencode", "session": "visible", "repo": dir.path(),
+        "task": "worker", "role": "c0"
+    });
+    let args = json!({"scope": scope, "available": [
+        "gpt-6-luna", "mai-code-2-flash", "inditex/KAIA/deepseek-v4.1-flash",
+        "inditex/KAIA/glm-5.3-flash"
+    ]});
+
+    let catalog = read_catalog();
+    assert_eq!(catalog, ok(server.tool("route_catalog", json!({}))));
+    assert_eq!(catalog["hiddenModels"], json!([]));
+    let choice = ok(server.tool("route_select", args.clone()));
+    assert_eq!(choice["model"], "inditex/KAIA/glm-5.3-flash");
+    assert!(choice.get("token").is_none());
+
+    let hidden = json!({"providerID": "github-copilot", "modelID": "inditex/KAIA/glm-5.3-flash"});
+    std::fs::write(
+        &settings,
+        json!({"hiddenModels": [
+            hidden, hidden,
+            {"providerID": "elsewhere", "modelID": "inditex/KAIA/deepseek-v4.1-flash"},
+            {"providerID": "github-copilot", "modelID": "deepseek-v4.1-flash"},
+            {"providerID": "openai", "modelID": "gpt-6.1-terra"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let catalog = read_catalog();
+    assert_eq!(catalog, ok(server.tool("route_catalog", json!({}))));
+    assert_eq!(catalog["hiddenModels"], json!([hidden]));
+
+    std::fs::write(&settings, r#"{"hiddenModels":[["SECRET","unexpected"]]}"#).unwrap();
+    let error = server.tool("route_select", args.clone());
+    assert_eq!(error["isError"], true);
+    assert_eq!(
+        error["structuredContent"]["code"],
+        "invalid_openchamber_settings"
+    );
+    assert!(!error.to_string().contains("SECRET"));
+    let catalog = read_catalog();
+    assert_eq!(catalog, ok(server.tool("route_catalog", json!({}))));
+    assert!(catalog["openCodeVisibilityError"].is_string());
+    assert!(catalog.get("hiddenModels").is_none());
+    assert!(!catalog.to_string().contains("SECRET"));
+    let codex_scope = json!({
+        "client": "codex", "session": "visible", "repo": dir.path(),
+        "task": "codex-worker", "role": "c0"
+    });
+    assert_eq!(
+        ok(server.tool("route_select", selection(&codex_scope, false)))["model"],
+        "gpt-6.1-terra"
+    );
+
+    std::fs::write(&settings, json!({"hiddenModels":[hidden]}).to_string()).unwrap();
+    let mut reserve = args;
+    reserve["reserve"] = json!(true);
+    let choice = ok(server.tool("route_select", reserve));
+    assert_eq!(choice["model"], "inditex/KAIA/deepseek-v4.1-flash");
+    assert_eq!(choice["attempt"], 1);
+    assert!(choice["token"].is_string());
+}
+
+#[test]
+fn catalog_config_environment_is_shared_and_flag_takes_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let db = d.join("state.sqlite");
+    let config = d.join("config.toml");
+    let override_config = d.join("override.toml");
+    let catalog = r#"
+[opencode.c0]
+strategy = "priority"
+choices = [
+  { profile = "custom-worker", model = "team/group/model", effort = "default", provider = "provider" },
+]
+"#;
+    std::fs::write(&config, catalog).unwrap();
+    std::fs::write(
+        &override_config,
+        catalog.replace("custom-worker", "override-worker"),
+    )
+    .unwrap();
+    for (flag, profile) in [
+        (None, "custom-worker"),
+        (Some(override_config.as_path()), "override-worker"),
+    ] {
+        let mut command = Command::new(BIN);
+        command
+            .env("XDG_CONFIG_HOME", d)
+            .env("ANTDEV_ROUTER_CONFIG", &config);
+        if let Some(flag) = flag {
+            command.arg("--config").arg(flag);
+        }
+        let output = command.arg("catalog").output().unwrap();
+        assert!(output.status.success());
+        let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut server = Server::start_configured(&db, flag, Some(&config));
+        assert_eq!(cli, ok(server.tool("route_catalog", json!({}))));
+        assert_eq!(
+            cli["catalog"]["opencode"]["c0"]["choices"][0]["profile"],
+            profile
+        );
+    }
 }
 
 #[test]

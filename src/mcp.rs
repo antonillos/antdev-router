@@ -1,10 +1,11 @@
 use crate::{
-    Cli, history_repo, open_db,
+    Cli, history_repo, load_catalog, open_db,
     review_plan::{self, ReviewRound},
 };
 use antdev_router::{
-    Catalog, DEFAULT, LegacyRecovery, Scope, TerminalCorrection, correct_terminal, init, parse,
-    recover_legacy, report, resume, select, status, terminal_correction_history,
+    Catalog, LegacyRecovery, OPENCHAMBER_SETTINGS_ERROR, Scope, TerminalCorrection, catalog_view,
+    correct_terminal, init, recover_legacy, report, resume, select, status,
+    terminal_correction_history,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -22,7 +23,7 @@ use rmcp::{
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, sync::Mutex};
+use std::{path::PathBuf, sync::Mutex};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -249,6 +250,7 @@ fn public_error_code(message: &str) -> Option<&'static str> {
         ("unknown or closed reservation", "reservation_not_pending"),
         ("conflicting terminal correction", "correction_conflict"),
         ("no eligible model", "no_eligible_model"),
+        (OPENCHAMBER_SETTINGS_ERROR, "invalid_openchamber_settings"),
     ];
     if INVALID_ARGUMENTS.contains(&message) {
         return Some("invalid_arguments");
@@ -419,9 +421,9 @@ impl Router {
         })
     }
 
-    #[tool(description = "Read the configured client, role and model catalog")]
+    #[tool(description = "Read ordered routes and catalog models hidden in OpenChamber")]
     fn route_catalog(&self, Parameters(_): Parameters<Empty>) -> CallToolResult {
-        CallToolResult::structured(json!({"catalog": self.catalog}))
+        CallToolResult::structured(catalog_view(&self.catalog))
     }
 
     #[tool(description = "Check router version, catalog and SQLite access")]
@@ -477,8 +479,7 @@ impl ServerHandler for Router {
 
 #[tokio::main(flavor = "current_thread")]
 pub(super) async fn serve(cli: Cli) -> Result<()> {
-    let source = cli.config.map(fs::read_to_string).transpose()?;
-    let catalog = parse(source.as_deref().unwrap_or(DEFAULT))?;
+    let catalog = load_catalog(cli.config)?;
     let db = open_db(cli.db)?;
     ensure!(
         db.path().is_some_and(|path| !path.is_empty()),

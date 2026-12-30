@@ -1,11 +1,20 @@
 use serde_json::Value;
+use std::path::Path;
 use std::process::Command;
+
+fn router(config_home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_antdev-router"));
+    command
+        .env("XDG_CONFIG_HOME", config_home)
+        .env_remove("ANTDEV_ROUTER_CONFIG");
+    command
+}
 
 #[test]
 fn doctor_validates_the_builtin_catalog_without_opening_state() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("attempts.sqlite");
-    let result = ok(Command::new(env!("CARGO_BIN_EXE_antdev-router"))
+    let result = ok(router(dir.path())
         .current_dir(dir.path())
         .arg("--db")
         .arg(&db)
@@ -24,7 +33,7 @@ fn scoped(
     task: &str,
     role: &str,
 ) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_antdev-router"));
+    let mut cmd = router(dir);
     cmd.current_dir(dir)
         .arg("--db")
         .arg(dir.join("shared.sqlite"))
@@ -34,7 +43,7 @@ fn scoped(
     if command == "select" {
         cmd.args([
             "--available",
-            "gpt-5.6-luna,gpt-6-luna,gpt-6.1-terra,gpt-6.2-sol,glm-5.3-flash",
+            "gpt-5.6-luna,gpt-6-luna,gpt-6.1-terra,gpt-6.2-sol,inditex/KAIA/glm-5.3-flash",
         ]);
     }
     cmd
@@ -116,7 +125,12 @@ fn routes_all_worker_roles_for_both_clients() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     for (client, role, profile, model) in [
-        ("opencode", "c0", "antdev-worker-c0", "glm-5.3-flash"),
+        (
+            "opencode",
+            "c0",
+            "antdev-worker-c0",
+            "inditex/KAIA/glm-5.3-flash",
+        ),
         ("opencode", "c1", "antdev-worker-c1", "gpt-6-luna"),
         ("opencode", "c2", "antdev-worker-c2", "gpt-6.1-terra"),
         ("opencode", "c3", "antdev-worker-c3", "gpt-6.2-sol"),
@@ -142,7 +156,7 @@ fn routes_all_worker_roles_for_both_clients() {
 fn memory_database_allows_preview_but_rejects_reservation() {
     let dir = tempfile::tempdir().unwrap();
     let command = |reserve: bool| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_antdev-router"));
+        let mut cmd = router(dir.path());
         cmd.current_dir(dir.path()).args([
             "--db",
             ":memory:",
@@ -168,7 +182,7 @@ fn memory_database_allows_preview_but_rejects_reservation() {
 }
 
 fn cli(dir: &std::path::Path, command: &str, task: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_antdev-router"));
+    let mut cmd = router(dir);
     cmd.current_dir(dir).args([
         "--db",
         "state.sqlite",
@@ -185,7 +199,7 @@ fn cli(dir: &std::path::Path, command: &str, task: &str) -> Command {
     if command == "select" {
         cmd.args([
             "--available",
-            "gpt-6.1-terra,gpt-6.2-sol,gpt-6-luna,glm-5.3-flash",
+            "gpt-6.1-terra,gpt-6.2-sol,gpt-6-luna,inditex/KAIA/glm-5.3-flash",
         ]);
     }
     cmd
@@ -528,26 +542,141 @@ fn restart_and_budget() {
 #[test]
 fn selects_glm_when_earlier_signers_are_unavailable() {
     let dir = tempfile::tempdir().unwrap();
-    let reservation = ok(Command::new(env!("CARGO_BIN_EXE_antdev-router"))
-        .current_dir(dir.path())
-        .args([
-            "--db",
-            "state.sqlite",
-            "select",
-            "--client",
-            "opencode",
-            "--session",
-            "s",
-            "--task",
-            "t",
-            "--role",
-            "commit",
-            "--available",
-            "glm-5.3-flash",
-            "--reserve",
-        ]));
+    let reservation = ok(router(dir.path()).current_dir(dir.path()).args([
+        "--db",
+        "state.sqlite",
+        "select",
+        "--client",
+        "opencode",
+        "--session",
+        "s",
+        "--task",
+        "t",
+        "--role",
+        "commit",
+        "--available",
+        "inditex/KAIA/glm-5.3-flash",
+        "--reserve",
+    ]));
     assert_eq!(reservation["profile"], "commit-worker");
     assert_eq!(reservation["attempt"], 1);
+}
+
+#[test]
+fn full_glm_id_keeps_prior_attempt_exclusions_and_session_quarantine() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let old_config = d.join("prior.toml");
+    std::fs::write(&old_config, r#"
+[opencode.commit]
+choices = [
+  { profile = "commit-worker", model = "glm-5.3-flash", effort = "default", provider = "github-copilot" },
+]
+"#).unwrap();
+    for task in ["legacy-a", "legacy-b"] {
+        let reservation = ok(router(d)
+            .current_dir(d)
+            .arg("--config")
+            .arg(&old_config)
+            .args([
+                "--db",
+                "state.sqlite",
+                "select",
+                "--client",
+                "opencode",
+                "--session",
+                "one",
+                "--task",
+                task,
+                "--role",
+                "commit",
+                "--available",
+                "glm-5.3-flash",
+                "--reserve",
+            ]));
+        finish(d, task, &reservation, "timeout");
+        assert_eq!(ok(&mut cli(d, "status", task))[0]["model"], "glm-5.3-flash");
+        let probe = |task: &str| {
+            let mut command = router(d);
+            command.current_dir(d).args([
+                "--db",
+                "state.sqlite",
+                "select",
+                "--client",
+                "opencode",
+                "--session",
+                "one",
+                "--task",
+                task,
+                "--role",
+                "commit",
+                "--available",
+                "inditex/KAIA/glm-5.3-flash",
+            ]);
+            command
+        };
+        fails(&mut probe(task), "no eligible model");
+        if task == "legacy-a" {
+            assert_eq!(ok(&mut probe("new"))["model"], "inditex/KAIA/glm-5.3-flash");
+        } else {
+            fails(&mut probe("new"), "no eligible model");
+        }
+    }
+}
+
+#[test]
+fn openchamber_home_fallback_and_invalid_settings_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let settings = d.join(".config/openchamber");
+    std::fs::create_dir_all(&settings).unwrap();
+    let settings = settings.join("settings.json");
+    let selection = || {
+        let mut command = cli(d, "select", "visibility");
+        command.env_remove("XDG_CONFIG_HOME").env("HOME", d);
+        command
+    };
+    assert_eq!(ok(&mut selection())["profile"], "commit-worker-terra");
+    std::fs::write(&settings, r#"{"unrelatedPreference":true}"#).unwrap();
+    assert_eq!(ok(&mut selection())["profile"], "commit-worker-terra");
+    std::fs::write(
+        &settings,
+        r#"{"hiddenModels":[
+        {"providerID":"github-copilot","modelID":"gpt-6.1-terra"}
+    ]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ok(selection().arg("--reserve"))["profile"],
+        "commit-worker-sol"
+    );
+    std::fs::write(&settings, r#"{"hiddenModels":null}"#).unwrap();
+    fails(
+        selection().arg("--reserve"),
+        "cannot read valid OpenChamber model visibility settings",
+    );
+}
+
+#[test]
+fn priority_strategy_and_model_id_validation() {
+    let valid = r#"
+[opencode.c0]
+strategy = "priority"
+choices = [
+    { profile = "worker", model = "org/team/model", effort = "default", provider = "provider" },
+]
+"#;
+    assert!(antdev_router::parse(valid).is_ok());
+    assert!(antdev_router::parse(&valid.replace("priority", "unsupported")).is_err());
+    for model in [
+        "org//model",
+        "/org/model",
+        "org/model/",
+        "org/a model",
+        "model#high",
+    ] {
+        assert!(antdev_router::parse(&valid.replace("org/team/model", model)).is_err());
+    }
 }
 
 #[test]
@@ -627,7 +756,7 @@ fn quarantine_and_provider_limit() {
 #[test]
 fn codex_and_unknown_models() {
     let dir = tempfile::tempdir().unwrap();
-    let mut c = Command::new(env!("CARGO_BIN_EXE_antdev-router"));
+    let mut c = router(dir.path());
     c.current_dir(dir.path()).args([
         "--db",
         "state.sqlite",

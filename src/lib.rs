@@ -2,9 +2,20 @@ use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    env, fs,
+    io::ErrorKind,
+    path::PathBuf,
+};
 
 pub const DEFAULT: &str = include_str!("../config/routing.toml");
+pub const OPENCHAMBER_SETTINGS_ERROR: &str =
+    "cannot read valid OpenChamber model visibility settings";
+const LEGACY_GLM: &str = "glm-5.3-flash";
+const FULL_GLM: &str = "inditex/KAIA/glm-5.3-flash";
+const COPILOT: &str = "github-copilot";
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
@@ -13,11 +24,40 @@ pub struct Choice {
     effort: String,
     provider: String,
 }
+
+impl Choice {
+    fn is_hidden(&self, hidden: &BTreeSet<ModelPair>) -> bool {
+        hidden.iter().any(|pair| self.matches(pair))
+    }
+
+    fn matches(&self, pair: &ModelPair) -> bool {
+        self.provider == pair.provider && self.model == pair.model
+    }
+
+    fn legacy_model(&self, client: &str) -> &str {
+        match (client, self.provider.as_str(), self.model.as_str()) {
+            ("opencode", COPILOT, FULL_GLM) => LEGACY_GLM,
+            ("opencode", COPILOT, LEGACY_GLM) => FULL_GLM,
+            _ => &self.model,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Strategy {
+    #[default]
+    Priority,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Route {
+    #[serde(rename = "strategy", default, skip_serializing)]
+    _strategy: Strategy,
     choices: Vec<Choice>,
 }
+
 pub type Catalog = BTreeMap<String, BTreeMap<String, Route>>;
 
 pub fn parse(input: &str) -> Result<Catalog> {
@@ -33,16 +73,99 @@ pub fn parse(input: &str) -> Result<Catalog> {
             ensure!(!role.is_empty() && !route.choices.is_empty(), "empty route");
             for c in &route.choices {
                 ensure!(
-                    [&c.profile, &c.model, &c.provider, &c.effort]
+                    [&c.profile, &c.provider, &c.effort]
                         .iter()
                         .all(|v| !v.trim().is_empty())
                         && seen.insert(&c.model),
                     "empty or duplicate choice in {role}"
                 );
+                ensure!(valid_model_id(&c.model), "invalid model ID in {role}");
             }
         }
     }
     Ok(catalog)
+}
+
+fn valid_model_id(id: &str) -> bool {
+    id.split('/').all(|segment| {
+        !segment.is_empty()
+            && !segment.contains(|ch: char| ch.is_whitespace() || matches!(ch, '#' | ','))
+    })
+}
+
+#[derive(Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
+struct ModelPair {
+    #[serde(rename = "providerID")]
+    provider: String,
+    #[serde(rename = "modelID")]
+    model: String,
+}
+
+fn read_hidden_models() -> Result<BTreeSet<ModelPair>> {
+    let Some(base) = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    else {
+        return Ok(BTreeSet::new());
+    };
+    let path = base.join("openchamber/settings.json");
+    match fs::read(path) {
+        Ok(content) => parse_hidden_models(&content),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(_) => bail!(OPENCHAMBER_SETTINGS_ERROR),
+    }
+}
+
+fn parse_hidden_models(content: &[u8]) -> Result<BTreeSet<ModelPair>> {
+    let redacted = |_| anyhow::anyhow!(OPENCHAMBER_SETTINGS_ERROR);
+    let mut settings: serde_json::Map<String, Value> =
+        serde_json::from_slice(content).map_err(redacted)?;
+    let Some(hidden) = settings.remove("hiddenModels") else {
+        return Ok(BTreeSet::new());
+    };
+    let entries: Vec<serde_json::Map<String, Value>> =
+        serde_json::from_value(hidden).map_err(redacted)?;
+    entries.into_iter().map(parse_hidden_model).collect()
+}
+
+fn parse_hidden_model(entry: serde_json::Map<String, Value>) -> Result<ModelPair> {
+    let pair: ModelPair = serde_json::from_value(Value::Object(entry))
+        .map_err(|_| anyhow::anyhow!(OPENCHAMBER_SETTINGS_ERROR))?;
+    ensure!(
+        !pair.provider.is_empty()
+            && !pair.provider.contains(char::is_whitespace)
+            && valid_model_id(&pair.model),
+        OPENCHAMBER_SETTINGS_ERROR
+    );
+    Ok(pair)
+}
+
+pub fn catalog_view(catalog: &Catalog) -> Value {
+    let mut output = json!({"catalog": catalog, "hiddenModels": []});
+    if let Some(routes) = catalog.get("opencode") {
+        match read_hidden_models() {
+            Ok(hidden) => output["hiddenModels"] = json!(catalog_hidden_models(routes, hidden)),
+            Err(_) => {
+                return json!({"catalog": catalog, "openCodeVisibilityError": OPENCHAMBER_SETTINGS_ERROR});
+            }
+        }
+    }
+    output
+}
+
+fn catalog_hidden_models(
+    routes: &BTreeMap<String, Route>,
+    hidden: BTreeSet<ModelPair>,
+) -> Vec<ModelPair> {
+    let choices = routes.values().flat_map(|route| &route.choices);
+    let known = choices
+        .map(|choice| (&choice.provider, &choice.model))
+        .collect::<BTreeSet<_>>();
+    hidden
+        .into_iter()
+        .filter(|pair| known.contains(&(&pair.provider, &pair.model)))
+        .collect()
 }
 
 pub struct Scope {
@@ -128,7 +251,7 @@ pub fn status(db: &Connection, s: &Scope) -> Result<Vec<Value>> {
 fn history(db: &Connection, s: &Scope, include_corrections: bool) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
         "SELECT a.n,role,model,token,result,coalesce(a.evidence,b.evidence),b.cause,b.token IS NOT NULL,
-           EXISTS(SELECT 1 FROM terminal_corrections c WHERE c.task=a.task AND c.n=a.n)
+           EXISTS(SELECT 1 FROM terminal_corrections c WHERE c.task=a.task AND c.n=a.n),provider
          FROM attempts a LEFT JOIN legacy_blocks b USING(token) WHERE a.task=? ORDER BY a.n",
     )?;
     let rows = stmt.query_map([s.key()], |r| {
@@ -142,8 +265,11 @@ fn history(db: &Connection, s: &Scope, include_corrections: bool) -> Result<Vec<
                 item["cause"] = json!(cause);
             }
         }
-        if include_corrections && r.get::<_,bool>(8)? {
-            item["terminal_correction"] = json!(true);
+        if include_corrections {
+            item["provider"] = json!(r.get::<_, Option<String>>(9)?);
+            if r.get::<_,bool>(8)? {
+                item["terminal_correction"] = json!(true);
+            }
         }
         Ok(item)
     })?;
@@ -355,6 +481,13 @@ fn resumed(a: &Value) -> bool {
                 && matches!(a["cause"].as_str(), Some("stale_review" | "missing_review"))))
 }
 
+fn selection_hidden_models(client: &str) -> Result<BTreeSet<ModelPair>> {
+    match client {
+        "opencode" => read_hidden_models(),
+        _ => Ok(BTreeSet::new()),
+    }
+}
+
 pub fn select(
     db: &mut Connection,
     s: &Scope,
@@ -363,10 +496,11 @@ pub fn select(
     reserve: bool,
     reconciled: bool,
 ) -> Result<Value> {
+    let hidden = selection_hidden_models(&s.client)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let history = history(&tx, s, true)?;
     ensure_selection_retryable(&history, s, reserve, reconciled)?;
-    let c = eligible_choice(&tx, s, route, available, &history)?;
+    let c = eligible_choice(&tx, s, route, available, &history, &hidden)?;
     let out = selection_receipt(&tx, s, c, history.len(), reserve)?;
     tx.commit()?;
     Ok(out)
@@ -423,25 +557,35 @@ fn eligible_choice<'a>(
     route: &'a Route,
     available: &[String],
     history: &[Value],
+    hidden: &BTreeSet<ModelPair>,
 ) -> Result<&'a Choice> {
     for c in &route.choices {
-        if !available.contains(&c.model)
-            || history
-                .iter()
-                .any(|a| technical(a) && a["model"] == c.model)
-        {
+        if c.is_hidden(hidden) || !available.contains(&c.model) {
             continue;
         }
-        let blocked:bool=tx.query_row("SELECT count(*) FILTER(WHERE model=?1)>=2 OR
-            count(DISTINCT model) FILTER(WHERE provider=?2 AND result='rate-limit')>=2
-            FROM attempts WHERE session=?3 AND result IN ('provider-error','timeout','rate-limit','unavailable')",
-            params![c.model,c.provider,s.session_key()],|r|r.get(0))?;
-        if blocked {
+        let legacy = c.legacy_model(&s.client);
+        if history.iter().any(|a| {
+            technical(a)
+                && (a["model"] == c.model || (a["model"] == legacy && a["provider"] == c.provider))
+        }) || quarantined(tx, s, c, legacy)?
+        {
             continue;
         }
         return Ok(c);
     }
     bail!("no eligible model")
+}
+
+fn quarantined(tx: &Connection, s: &Scope, c: &Choice, legacy: &str) -> Result<bool> {
+    let legacy_glm = (s.client == "opencode").then_some(LEGACY_GLM);
+    Ok(tx.query_row(
+        "SELECT count(*) FILTER(WHERE model=?1 OR (model=?2 AND provider=?3))>=2 OR
+         count(DISTINCT CASE WHEN provider=?5 AND model=?6 THEN ?7 ELSE model END)
+             FILTER(WHERE provider=?3 AND result='rate-limit')>=2
+         FROM attempts WHERE session=?4 AND result IN ('provider-error','timeout','rate-limit','unavailable')",
+        params![c.model, legacy, c.provider, s.session_key(), COPILOT, legacy_glm, FULL_GLM],
+        |r| r.get(0),
+    )?)
 }
 
 pub fn report(db: &Connection, s: &Scope, token: &str, result: &str) -> Result<Value> {

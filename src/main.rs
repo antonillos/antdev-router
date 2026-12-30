@@ -2,8 +2,8 @@ mod mcp;
 mod review_plan;
 
 use antdev_router::{
-    Catalog, DEFAULT, LegacyRecovery, Scope, TerminalCorrection, correct_terminal, init, parse,
-    recover_legacy, report, resume, select, status, terminal_correction_history,
+    Catalog, DEFAULT, LegacyRecovery, Scope, TerminalCorrection, catalog_view, correct_terminal,
+    init, parse, recover_legacy, report, resume, select, status, terminal_correction_history,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -21,7 +21,7 @@ use std::{
     version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("ANTDEV_ROUTER_BUILD_DATE"), ")")
 )]
 struct Cli {
-    /// Override the built-in routing catalog with a TOML file.
+    /// Override the routing catalog, including any path set in ANTDEV_ROUTER_CONFIG.
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
     /// Use a specific SQLite state database.
@@ -47,6 +47,8 @@ struct Identity {
 enum Command {
     /// Validate the routing catalog and SQLite support.
     Doctor,
+    /// Show ordered routes and catalog models hidden in OpenChamber.
+    Catalog,
     /// Serve the routing tools over MCP stdio.
     Mcp,
     /// Show the recorded attempts for a task.
@@ -151,11 +153,20 @@ fn open_db(db: Option<PathBuf>) -> Result<Connection> {
     Ok(Connection::open(path)?)
 }
 
+fn load_catalog(config: Option<PathBuf>) -> Result<Catalog> {
+    let source = config
+        .or_else(|| env::var_os("ANTDEV_ROUTER_CONFIG").map(PathBuf::from))
+        .map(fs::read_to_string)
+        .transpose()?;
+    parse(source.as_deref().unwrap_or(DEFAULT))
+}
+
 fn run(cli: Cli) -> Result<Value> {
-    let config = cli.config.map(fs::read_to_string).transpose()?;
-    let catalog = parse(config.as_deref().unwrap_or(DEFAULT))?;
-    let Some(id) = cli.command.identity() else {
-        return doctor(&catalog);
+    let catalog = load_catalog(cli.config)?;
+    let id = match &cli.command {
+        Command::Catalog => return Ok(catalog_view(&catalog)),
+        Command::Doctor => return doctor(&catalog),
+        command => command.identity().expect("command requires a scope"),
     };
     let s = resolve_scope(id, &cli.command, &catalog)?;
     let mut db = open_command_db(cli.db, &cli.command)?;
@@ -170,7 +181,7 @@ fn doctor(catalog: &Catalog) -> Result<Value> {
 impl Command {
     fn identity(&self) -> Option<&Identity> {
         match self {
-            Self::Doctor | Self::Mcp => None,
+            Self::Catalog | Self::Doctor | Self::Mcp => None,
             Self::CorrectTerminal { scope, .. }
             | Self::RecoverLegacy { scope, .. }
             | Self::Resume { scope, .. }
@@ -256,7 +267,7 @@ fn dispatch(command: Command, db: &mut Connection, s: &Scope, catalog: &Catalog)
         Command::TerminalCorrectionHistory { .. } => {
             Ok(json!({"corrections": terminal_correction_history(db, s)?}))
         }
-        Command::Doctor | Command::Mcp => unreachable!(),
+        Command::Catalog | Command::Doctor | Command::Mcp => unreachable!(),
         command @ (Command::Report { .. }
         | Command::RecoverLegacy { .. }
         | Command::CorrectTerminal { .. }
