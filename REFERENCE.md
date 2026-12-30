@@ -40,7 +40,7 @@ The example uses jq to extract the reservation token. The first selection previe
 - Each OpenCode preview and reservation reads `$XDG_CONFIG_HOME/openchamber/settings.json` or `~/.config/openchamber/settings.json`. Choices listed in `hiddenModels` are skipped by exact `providerID` and `modelID`. A missing file or field means no models are hidden. Invalid or unreadable settings stop OpenCode selection. Codex selection works independently of these settings.
 - Run `antdev-router catalog` or call `route_catalog` to get the catalog and its hidden OpenCode model pairs. Each role contains an ordered `choices` array. If settings are invalid or unreadable, the response includes `openCodeVisibilityError` in place of `hiddenModels`. OpenCode consumers must stop on this error.
 - OpenCode signing prefers Terra, Sol, Luna (`github-copilot/gpt-6-luna#high`), then GLM. GLM is eligible when earlier choices are unavailable and the task still has budget. Historical technical failures recorded against the short GLM ID still apply to the full ID. The default catalog is embedded, so reinstall the binary and restart running MCP clients to load updates.
-- Each task has at most three reservations. SQLite serializes selection and reservation. A pending attempt blocks another launch even after a crash. Recover its token with status. Do not report a timeout from silence alone. Never clear a pending reservation without reconciling the worker and any external effects.
+- Each task has at most three reservations. SQLite serializes selection and reservation. A pending attempt blocks another reservation even after a crash. Recover its token with status. Do not report a timeout from silence alone. Never clear a pending reservation without reconciling the worker and any external effects.
 - Report `success`, `blocked_terminal` or legacy `blocked` to close the task. Use `blocked_terminal` for denials, cancellation, signing errors and non-retryable failures. Technical results are `provider-error`, `timeout`, `unavailable` and `rate-limit`. A retry requires `--reconciled`, an assertion by the caller. Respect provider cooldowns and exclude affected candidates.
 - Report or reconcile `blocked_recoverable` for stale or missing review evidence, or a supervised development worker waiting solely for a functional or technical decision within authorized scope. The supervisor classifies the stop. Denials, cancellation, signing failures and other definitive stops must stay terminal. After verifying the review or recording the explicit decision, confirming termination and checking effects, run `antdev-router --db "$db" resume "${scope[@]}" --token "$token" --terminated --effects-checked --evidence "Reviewed the current revision"`. Only the latest recoverable token can resume, once, before the third launch. Status retains the result and adds `evidence`. Resume grants no permissions and consumes no launch. Select and reserve normally without `--reconciled` for this correction. The same eligible model can return without a provider penalty. All prior launches and technical exclusions still count.
 - First access upgrades legacy SQLite tables transactionally, preserving tokens and results. Upgrade all clients sharing a database together.
@@ -48,6 +48,16 @@ The example uses jq to extract the reservation token. The first selection previe
 - Skip models with prior technical failures on this task. Two technical failures quarantine a model for the session within this client and checkout. Rate limits on two distinct models of one provider quarantine that provider. No eligible choice means stop. The router cannot enforce a launch outside this protocol.
 - State lives in `$XDG_STATE_HOME/antdev-router/attempts.sqlite` or `~/.local/state/antdev-router/attempts.sqlite`. Keep it local and private. Use the same absolute database path on every call. Reservations reject temporary and in-memory databases because a new process would lose the pending token. It stores identifiers, paths, models, providers, tokens, results and correction summaries. Keep prompts and secrets out of summaries. History persists until explicitly removed outside the CLI.
 - Commands print JSON on success. Check exit status before parsing. Runtime errors return nonzero with JSON on stderr. Argument errors show CLI usage. Doctor validates the catalog and initializes an in-memory schema. It does not probe providers or client registrations.
+
+### Claim interactive OpenCode development dispatch
+
+Use one private persistent database and the same canonical repository, parent session, task, development role (`c0` through `c3`) and attempt across selection, dispatch and reconciliation. Check for `dispatch_claims: true` in CLI `doctor` or MCP `route_doctor`. Interactive OpenCode development callers opt in with `select --reserve --dispatch-managed` or `route_select` with `reserve: true, dispatch_managed: true`. Scheduled routing, signing, Codex and existing reservations keep their normal workflow. An ordinary or pre-upgrade pending reservation cannot be claimed.
+
+Immediately before dispatch, call `claim-dispatch` with the original scope, `--attempt N` and the selected `--profile PROFILE`. Start the worker only if the call returns `{"attempt":N,"claimed":true}`. Replays, including simultaneous calls or calls after a restart, return `claimed: false` for the same pending attempt and profile. Scope, attempt, profile and any supplied `--token` must match. Claims and bindings use the private router connection; the native caller can use the exact scope and attempt without a token. The result contains no token.
+
+As soon as the runtime provides the actual worker session ID, run `bind-worker` with the same scope and attempt and `--worker-session ID`. The ID must be an opaque nonempty child identifier distinct from the parent session. While pending, the first binding is durable, and repeating the same binding is idempotent. A different ID or an ID bound to another reservation is rejected. Binding cannot authorize a launch. A managed success requires a binding.
+
+Status exposes `dispatch: {"claimed":false}` before the claim and `dispatch: {"claimed":true,"worker_session":"..."}` once the worker is known. A claimed attempt without a binding may have launched a worker. If the caller is interrupted, use status and the runtime to identify the worker and check its effects. If independently verified, record its session while the attempt is pending. Reconcile only once termination or absence of a worker and external effects are confirmed. If uncertain, keep the attempt pending. A claim is never reset, and a retry follows the usual outcome and budget rules.
 
 ### Recover a pre-upgrade review block
 
@@ -103,16 +113,18 @@ MCP requires an absolute repository path. The CLI accepts relative repository pa
 
 | Tool | Arguments | Structured result |
 | --- | --- | --- |
-| `route_select` | `scope`, `available` (array of model IDs), optional `reserve` and `reconciled` (both default to false) | `profile`, `model`, `effort`, `provider`, `attempt`, and `token` only for a reservation |
+| `route_select` | `scope`, `available` (array of model IDs), optional `reserve`, `reconciled` and `dispatch_managed` (default to false) | `profile`, `model`, `effort`, `provider`, `attempt`, and `token` only for a reservation |
+| `route_claim_dispatch` | `scope`, `attempt`, `profile`, optional `token` | `{"attempt":1,"claimed":true}` for the winning claim, or `claimed: false` on replay |
+| `route_bind_worker` | `scope`, `attempt`, `worker_session`, optional `token` | `{"attempt":1,"worker_session":"..."}` |
 | `route_report` | `scope`, `token`, `result` | `{"result":"success"}` for a successful worker outcome |
-| `route_status` | `scope` | `{"attempts":[...]}` in attempt order. Entries contain `attempt`, `role`, `model`, `token` and `result`. |
+| `route_status` | `scope` | `{"attempts":[...]}` in attempt order. Entries contain `attempt`, `role`, `model`, `token` and `result`, with `dispatch` on managed attempts. |
 | `route_reconcile` | `scope`, `token`, `result`, `terminated: true`, `effects_checked: true` | `{"result":"provider-error"}` for a confirmed provider failure |
 | `route_recover_legacy` | Original `scope`, `token`, `terminated: true`, `effects_checked: true`, `approved: true`, `cause` (`stale_review` or `missing_review`), nonblank `evidence` string | `{"recovered":true}` |
 | `route_correct_terminal` | Original `scope`, `token`, `cause: "erroneous_classification"`, nonzero unsigned 32-bit `supervisor_id` and `evidence_id`, and `approved: true`, `terminated: true`, `effects_checked: true` | `{"corrected":true,"attempt":1}` for attempt 1 |
 | `route_terminal_correction_history` | Original `scope`, optional `exact_repo` (default `false`) | `{"corrections": [...]}` with scoped correction attestations, or an empty array |
 | `route_resume` | Original `scope`, `token`, `terminated: true`, `effects_checked: true`, nonblank `evidence` string | `{"resumed":true}` |
 | `route_catalog` | `{}` | `{"catalog":{...},"hiddenModels":[...]}` with ordered choices per role and exact hidden OpenCode model pairs, or `openCodeVisibilityError` in place of `hiddenModels` |
-| `route_doctor` | `{}` | `version`, `clients` and `storage: "ok"` |
+| `route_doctor` | `{}` | `version`, `clients`, `storage: "ok"` and `dispatch_claims: true` |
 
 For example, call `route_select` with these arguments to preview a choice:
 
@@ -128,7 +140,7 @@ The default catalog returns:
 
 Call again with `reserve: true` before launch. Report each reservation once with its token. Valid results are `success`, `blocked`, `blocked_terminal`, `blocked_recoverable`, `provider-error`, `timeout`, `unavailable` and `rate-limit`. After a supervisor restart, use status to recover a pending token. Reconcile only after confirming worker termination and checking external effects. Reconciliation records an outcome for the existing attempt. It never resets the attempt budget or creates a new reservation. After a confirmed technical result and reconciliation of prior effects, use `reserve: true` and `reconciled: true` to reserve a retry.
 
-Tool failures set `isError: true` with `structuredContent` containing a stable `code` and a human-readable `message`. Codes are `invalid_arguments`, `unknown_tool`, `unknown_route`, `role_mismatch`, `budget_exhausted`, `task_not_retryable`, `reconciliation_required`, `reservation_not_pending`, `correction_conflict`, `no_eligible_model`, `invalid_openchamber_settings` and `storage_error`. Protocol errors use normal MCP JSON-RPC errors.
+Tool failures set `isError: true` with `structuredContent` containing a stable `code` and a human-readable `message`. Codes are `invalid_arguments`, `unknown_tool`, `unknown_route`, `role_mismatch`, `budget_exhausted`, `task_not_retryable`, `reconciliation_required`, `reservation_not_pending`, `correction_conflict`, `dispatch_profile_mismatch`, `worker_binding_conflict`, `no_eligible_model`, `invalid_openchamber_settings` and `storage_error`. Protocol errors use normal MCP JSON-RPC errors.
 
 ## Development
 

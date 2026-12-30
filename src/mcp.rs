@@ -3,9 +3,9 @@ use crate::{
     review_plan::{self, ReviewRound},
 };
 use antdev_router::{
-    Catalog, LegacyRecovery, OPENCHAMBER_SETTINGS_ERROR, Scope, TerminalCorrection, catalog_view,
-    correct_terminal, init, recover_legacy, report, resume, select, status,
-    terminal_correction_history,
+    Catalog, LegacyRecovery, OPENCHAMBER_SETTINGS_ERROR, Scope, TerminalCorrection, bind_worker,
+    catalog_view, claim_dispatch, correct_terminal, init, recover_legacy, report, resume,
+    select_with_dispatch, status, terminal_correction_history,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -89,6 +89,26 @@ struct Selection {
     reserve: bool,
     #[serde(default)]
     reconciled: bool,
+    #[serde(default)]
+    dispatch_managed: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DispatchClaim {
+    scope: Identity,
+    attempt: u32,
+    token: Option<String>,
+    profile: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WorkerBinding {
+    scope: Identity,
+    attempt: u32,
+    token: Option<String>,
+    worker_session: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -235,6 +255,9 @@ fn public_error_code(message: &str) -> Option<&'static str> {
         "non UTF-8 path",
         "available must contain nonempty model IDs",
         "reconciled requires reserve",
+        "dispatch_managed requires reserve",
+        "dispatch requires an OpenCode development scope",
+        "invalid worker session",
     ];
     const PUBLIC_ERRORS: &[(&str, &str)] = &[
         ("unknown route", "unknown_route"),
@@ -248,6 +271,15 @@ fn public_error_code(message: &str) -> Option<&'static str> {
             "reconciliation_required",
         ),
         ("unknown or closed reservation", "reservation_not_pending"),
+        (
+            "unknown or closed managed reservation",
+            "reservation_not_pending",
+        ),
+        ("dispatch profile mismatch", "dispatch_profile_mismatch"),
+        (
+            "dispatch claim unavailable or worker binding conflicts",
+            "worker_binding_conflict",
+        ),
         ("conflicting terminal correction", "correction_conflict"),
         ("no eligible model", "no_eligible_model"),
         (OPENCHAMBER_SETTINGS_ERROR, "invalid_openchamber_settings"),
@@ -298,13 +330,42 @@ impl Router {
             );
             let scope = input.scope.resolve(&self.catalog)?;
             let route = &self.catalog[&scope.client][&scope.role];
-            select(
+            select_with_dispatch(
                 db,
                 &scope,
                 route,
                 &input.available,
                 input.reserve,
                 input.reconciled,
+                input.dispatch_managed,
+            )
+        })
+    }
+
+    #[tool(description = "Atomically grant permission to dispatch an exact managed attempt once")]
+    fn route_claim_dispatch(&self, Parameters(input): Parameters<DispatchClaim>) -> CallToolResult {
+        self.with_db(|db| {
+            let scope = input.scope.resolve(&self.catalog)?;
+            claim_dispatch(
+                db,
+                &scope,
+                input.attempt,
+                input.token.as_deref(),
+                &input.profile,
+            )
+        })
+    }
+
+    #[tool(description = "Record the actual child session for a claimed managed attempt")]
+    fn route_bind_worker(&self, Parameters(input): Parameters<WorkerBinding>) -> CallToolResult {
+        self.with_db(|db| {
+            let scope = input.scope.resolve(&self.catalog)?;
+            bind_worker(
+                db,
+                &scope,
+                input.attempt,
+                input.token.as_deref(),
+                &input.worker_session,
             )
         })
     }
@@ -430,7 +491,7 @@ impl Router {
     fn route_doctor(&self, Parameters(_): Parameters<Empty>) -> CallToolResult {
         self.with_db(|db| {
             db.query_row("SELECT count(*) FROM attempts", [], |row| row.get::<_, i64>(0))?;
-            Ok(json!({"version": env!("CARGO_PKG_VERSION"), "clients": self.catalog.keys().collect::<Vec<_>>(), "storage": "ok"}))
+            Ok(json!({"version": env!("CARGO_PKG_VERSION"), "clients": self.catalog.keys().collect::<Vec<_>>(), "storage": "ok", "dispatch_claims": true}))
         })
     }
 }

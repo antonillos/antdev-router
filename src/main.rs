@@ -2,8 +2,9 @@ mod mcp;
 mod review_plan;
 
 use antdev_router::{
-    Catalog, DEFAULT, LegacyRecovery, Scope, TerminalCorrection, catalog_view, correct_terminal,
-    init, parse, recover_legacy, report, resume, select, status, terminal_correction_history,
+    Catalog, DEFAULT, LegacyRecovery, Scope, TerminalCorrection, bind_worker, catalog_view,
+    claim_dispatch, correct_terminal, init, parse, recover_legacy, report, resume,
+    select_with_dispatch, status, terminal_correction_history,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -71,6 +72,31 @@ enum Command {
         reserve: bool,
         #[arg(long, requires = "reserve")]
         reconciled: bool,
+        /// Require a one-shot dispatch claim and worker binding for this reservation.
+        #[arg(long, requires = "reserve")]
+        dispatch_managed: bool,
+    },
+    /// Atomically grant permission to dispatch an exact managed attempt once.
+    ClaimDispatch {
+        #[command(flatten)]
+        scope: Identity,
+        #[arg(long)]
+        attempt: u32,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        profile: String,
+    },
+    /// Record the actual child session for a claimed managed attempt.
+    BindWorker {
+        #[command(flatten)]
+        scope: Identity,
+        #[arg(long)]
+        attempt: u32,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        worker_session: String,
     },
     /// Record the outcome of a pending reservation.
     Report {
@@ -175,7 +201,9 @@ fn run(cli: Cli) -> Result<Value> {
 
 fn doctor(catalog: &Catalog) -> Result<Value> {
     init(&Connection::open_in_memory()?)?;
-    Ok(json!({"version":env!("CARGO_PKG_VERSION"),"clients":catalog.keys().collect::<Vec<_>>()}))
+    Ok(
+        json!({"version":env!("CARGO_PKG_VERSION"),"clients":catalog.keys().collect::<Vec<_>>(),"dispatch_claims":true}),
+    )
 }
 
 impl Command {
@@ -186,6 +214,8 @@ impl Command {
             | Self::RecoverLegacy { scope, .. }
             | Self::Resume { scope, .. }
             | Self::Select { scope, .. }
+            | Self::ClaimDispatch { scope, .. }
+            | Self::BindWorker { scope, .. }
             | Self::Report { scope, .. }
             | Self::Status(scope)
             | Self::TerminalCorrectionHistory { scope, .. } => Some(scope),
@@ -255,23 +285,52 @@ fn dispatch(command: Command, db: &mut Connection, s: &Scope, catalog: &Catalog)
             available,
             reserve,
             reconciled,
+            dispatch_managed,
             ..
-        } => {
-            let route = catalog
-                .get(&s.client)
-                .and_then(|roles| roles.get(&s.role))
-                .context("unknown route")?;
-            select(db, s, route, &available, reserve, reconciled)
-        }
-        Command::Status(_) => Ok(json!(status(db, s)?)),
-        Command::TerminalCorrectionHistory { .. } => {
-            Ok(json!({"corrections": terminal_correction_history(db, s)?}))
-        }
+        } => catalog
+            .get(&s.client)
+            .and_then(|roles| roles.get(&s.role))
+            .context("unknown route")
+            .and_then(|route| {
+                select_with_dispatch(
+                    db,
+                    s,
+                    route,
+                    &available,
+                    reserve,
+                    reconciled,
+                    dispatch_managed,
+                )
+            }),
+        Command::Status(_) => status(db, s).map(|attempts| json!(attempts)),
+        Command::TerminalCorrectionHistory { .. } => terminal_correction_history(db, s)
+            .map(|corrections| json!({"corrections": corrections})),
         Command::Catalog | Command::Doctor | Command::Mcp => unreachable!(),
+        command @ (Command::ClaimDispatch { .. } | Command::BindWorker { .. }) => {
+            dispatch_worker(command, db, s)
+        }
         command @ (Command::Report { .. }
         | Command::RecoverLegacy { .. }
         | Command::CorrectTerminal { .. }
         | Command::Resume { .. }) => dispatch_outcome(command, db, s),
+    }
+}
+
+fn dispatch_worker(command: Command, db: &mut Connection, s: &Scope) -> Result<Value> {
+    match command {
+        Command::ClaimDispatch {
+            attempt,
+            token,
+            profile,
+            ..
+        } => claim_dispatch(db, s, attempt, token.as_deref(), &profile),
+        Command::BindWorker {
+            attempt,
+            token,
+            worker_session,
+            ..
+        } => bind_worker(db, s, attempt, token.as_deref(), &worker_session),
+        _ => unreachable!(),
     }
 }
 

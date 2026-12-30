@@ -21,6 +21,7 @@ fn doctor_validates_the_builtin_catalog_without_opening_state() {
         .arg("doctor"));
     assert_eq!(result["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(result["clients"], serde_json::json!(["codex", "opencode"]));
+    assert_eq!(result["dispatch_claims"], true);
     assert!(!db.exists());
 }
 
@@ -47,6 +48,70 @@ fn scoped(
         ]);
     }
     cmd
+}
+
+#[test]
+fn cli_managed_dispatch_persists_claim_and_binding_across_invocations() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let cli = |name| scoped(d, name, "opencode", "s", d, "t", "c2");
+    fails(cli("select").arg("--dispatch-managed"), "--reserve");
+    let reserved = ok(cli("select").args(["--reserve", "--dispatch-managed"]));
+    let profile = reserved["profile"].as_str().unwrap();
+    let token = reserved["token"].as_str().unwrap();
+    let claim = || {
+        let mut command = cli("claim-dispatch");
+        command.args(["--attempt", "1", "--profile", profile, "--token", token]);
+        command
+    };
+    assert_eq!(ok(&mut claim())["claimed"], true);
+    assert_eq!(ok(&mut claim())["claimed"], false);
+    let bind = ["--attempt", "1", "--worker-session", "child-cli"];
+    assert_eq!(
+        ok(cli("bind-worker").args(bind))["worker_session"],
+        "child-cli"
+    );
+    assert_eq!(
+        ok(cli("bind-worker").args(bind))["worker_session"],
+        "child-cli"
+    );
+    assert_eq!(
+        ok(&mut cli("status"))[0]["dispatch"]["worker_session"],
+        "child-cli"
+    );
+    ok(cli("report").args(["--token", token, "--result", "success"]));
+    fails(&mut claim(), "unknown or closed managed reservation");
+}
+
+#[test]
+fn legacy_pending_attempt_is_never_promoted_to_managed_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let repo = d.canonicalize().unwrap();
+    let session = serde_json::json!(["opencode", repo, "s"]).to_string();
+    let task = serde_json::json!([session, "t"]).to_string();
+    let db = rusqlite::Connection::open(d.join("shared.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE attempts(task TEXT, session TEXT, role TEXT, n INTEGER, model TEXT, provider TEXT,
+        token TEXT UNIQUE, result TEXT, PRIMARY KEY(task,n), UNIQUE(task,model));")
+        .unwrap();
+    db.execute(
+        "INSERT INTO attempts VALUES(?,?,'c3',1,'gpt-6.1-terra','github-copilot','legacy-token','pending')",
+        [&task, &session],
+    ).unwrap();
+    drop(db);
+
+    let cli = |name| scoped(d, name, "opencode", "s", d, "t", "c3");
+    fails(
+        cli("claim-dispatch").args(["--attempt", "1", "--profile", "profile"]),
+        "unknown or closed managed reservation",
+    );
+    let history = ok(&mut cli("status"));
+    assert_eq!(history[0]["token"], "legacy-token");
+    assert!(history[0].get("dispatch").is_none());
+    assert_eq!(
+        ok(cli("report").args(["--token", "legacy-token", "--result", "success"]))["result"],
+        "success"
+    );
 }
 
 #[test]

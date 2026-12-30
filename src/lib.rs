@@ -239,7 +239,12 @@ fn create_schema(db: &Connection) -> Result<()> {
             cause TEXT NOT NULL CHECK(cause='erroneous_classification'),
             supervisor_id INTEGER NOT NULL, evidence_id INTEGER NOT NULL,
             recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY(task,n));",
+            PRIMARY KEY(task,n));
+        CREATE TABLE IF NOT EXISTS dispatch_claims (
+            token TEXT PRIMARY KEY NOT NULL,
+            profile TEXT NOT NULL,
+            claimed INTEGER NOT NULL DEFAULT 0,
+            worker_session TEXT UNIQUE);",
     )?;
     Ok(())
 }
@@ -251,8 +256,10 @@ pub fn status(db: &Connection, s: &Scope) -> Result<Vec<Value>> {
 fn history(db: &Connection, s: &Scope, include_corrections: bool) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
         "SELECT a.n,role,model,token,result,coalesce(a.evidence,b.evidence),b.cause,b.token IS NOT NULL,
-           EXISTS(SELECT 1 FROM terminal_corrections c WHERE c.task=a.task AND c.n=a.n),provider
-         FROM attempts a LEFT JOIN legacy_blocks b USING(token) WHERE a.task=? ORDER BY a.n",
+           EXISTS(SELECT 1 FROM terminal_corrections c WHERE c.task=a.task AND c.n=a.n),provider,
+           d.claimed,d.worker_session
+         FROM attempts a LEFT JOIN legacy_blocks b USING(token)
+         LEFT JOIN dispatch_claims d USING(token) WHERE a.task=? ORDER BY a.n",
     )?;
     let rows = stmt.query_map([s.key()], |r| {
         let mut item = json!({"attempt":r.get::<_,i64>(0)?,"role":r.get::<_,String>(1)?,"model":r.get::<_,String>(2)?,"token":r.get::<_,String>(3)?,"result":r.get::<_,String>(4)?});
@@ -271,9 +278,20 @@ fn history(db: &Connection, s: &Scope, include_corrections: bool) -> Result<Vec<
                 item["terminal_correction"] = json!(true);
             }
         }
+        if let Some(claimed) = r.get::<_, Option<bool>>(10)? {
+            item["dispatch"] = dispatch_state(claimed, r.get(11)?);
+        }
         Ok(item)
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn dispatch_state(claimed: bool, worker_session: Option<String>) -> Value {
+    let mut state = json!({"claimed": claimed});
+    if let Some(worker_session) = worker_session {
+        state["worker_session"] = json!(worker_session);
+    }
+    state
 }
 
 /// Read correction attestations for one exact task scope, without private evidence or tokens.
@@ -496,12 +514,48 @@ pub fn select(
     reserve: bool,
     reconciled: bool,
 ) -> Result<Value> {
+    select_with_dispatch(db, s, route, available, reserve, reconciled, false)
+}
+
+pub fn select_with_dispatch(
+    db: &mut Connection,
+    s: &Scope,
+    route: &Route,
+    available: &[String],
+    reserve: bool,
+    reconciled: bool,
+    dispatch_managed: bool,
+) -> Result<Value> {
+    if dispatch_managed {
+        ensure!(reserve, "dispatch_managed requires reserve");
+        ensure_dispatch_scope(s)?;
+    }
+    select_attempt(
+        db,
+        s,
+        route,
+        available,
+        reserve,
+        reconciled,
+        dispatch_managed,
+    )
+}
+
+fn select_attempt(
+    db: &mut Connection,
+    s: &Scope,
+    route: &Route,
+    available: &[String],
+    reserve: bool,
+    reconciled: bool,
+    dispatch_managed: bool,
+) -> Result<Value> {
     let hidden = selection_hidden_models(&s.client)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let history = history(&tx, s, true)?;
     ensure_selection_retryable(&history, s, reserve, reconciled)?;
     let c = eligible_choice(&tx, s, route, available, &history, &hidden)?;
-    let out = selection_receipt(&tx, s, c, history.len(), reserve)?;
+    let out = selection_receipt(&tx, s, c, history.len(), reserve, dispatch_managed)?;
     tx.commit()?;
     Ok(out)
 }
@@ -512,6 +566,7 @@ fn selection_receipt(
     c: &Choice,
     prior_attempts: usize,
     reserve: bool,
+    dispatch_managed: bool,
 ) -> Result<Value> {
     let n = i64::try_from(prior_attempts)? + 1;
     let mut out = serde_json::to_value(c)?;
@@ -523,6 +578,12 @@ fn selection_receipt(
             params![s.key(), s.session_key(), s.role, n, c.model, c.provider],
             |r| r.get(0),
         )?;
+        if dispatch_managed {
+            tx.execute(
+                "INSERT INTO dispatch_claims(token,profile) VALUES(?,?)",
+                params![token, c.profile],
+            )?;
+        }
         out["token"] = json!(token);
     }
     Ok(out)
@@ -588,6 +649,94 @@ fn quarantined(tx: &Connection, s: &Scope, c: &Choice, legacy: &str) -> Result<b
     )?)
 }
 
+fn ensure_dispatch_scope(s: &Scope) -> Result<()> {
+    ensure!(
+        s.client == "opencode" && matches!(s.role.as_str(), "c0" | "c1" | "c2" | "c3"),
+        "dispatch requires an OpenCode development scope"
+    );
+    Ok(())
+}
+
+pub fn claim_dispatch(
+    db: &mut Connection,
+    s: &Scope,
+    attempt: u32,
+    token: Option<&str>,
+    profile: &str,
+) -> Result<Value> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let reservation = pending_dispatch(&tx, s, attempt, token)?;
+    let claimed = tx
+        .query_row(
+            "UPDATE dispatch_claims SET claimed=1 WHERE token=?1 AND profile=?2 AND claimed=0
+             RETURNING claimed",
+            params![reservation, profile],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?;
+    let claimed = match claimed {
+        Some(claimed) => claimed,
+        None => {
+            ensure!(
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dispatch_claims WHERE token=?1 AND profile=?2)",
+                    params![reservation, profile],
+                    |row| row.get::<_, bool>(0),
+                )?,
+                "dispatch profile mismatch"
+            );
+            false
+        }
+    };
+    tx.commit()?;
+    Ok(json!({"attempt": attempt, "claimed": claimed}))
+}
+
+pub fn bind_worker(
+    db: &mut Connection,
+    s: &Scope,
+    attempt: u32,
+    token: Option<&str>,
+    worker_session: &str,
+) -> Result<Value> {
+    ensure!(
+        !worker_session.trim().is_empty() && worker_session != s.session,
+        "invalid worker session"
+    );
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let reservation = pending_dispatch(&tx, s, attempt, token)?;
+    let changed = tx.execute(
+        "UPDATE dispatch_claims SET worker_session=?2 WHERE token=?1 AND claimed=1
+         AND (worker_session IS NULL OR worker_session=?2)
+         AND NOT EXISTS(SELECT 1 FROM dispatch_claims WHERE worker_session=?2 AND token<>?1)",
+        params![reservation, worker_session],
+    )?;
+    ensure!(
+        changed == 1,
+        "dispatch claim unavailable or worker binding conflicts"
+    );
+    tx.commit()?;
+    Ok(json!({"attempt": attempt, "worker_session": worker_session}))
+}
+
+fn pending_dispatch(
+    db: &Connection,
+    s: &Scope,
+    attempt: u32,
+    token: Option<&str>,
+) -> Result<String> {
+    ensure_dispatch_scope(s)?;
+    db.query_row(
+        "SELECT a.token FROM attempts a JOIN dispatch_claims d USING(token)
+         WHERE a.task=?1 AND a.session=?2 AND a.role=?3 AND a.n=?4 AND a.result='pending'
+         AND (?5 IS NULL OR a.token=?5)",
+        params![s.key(), s.session_key(), s.role, attempt, token],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| anyhow::anyhow!("unknown or closed managed reservation"))
+}
+
 pub fn report(db: &Connection, s: &Scope, token: &str, result: &str) -> Result<Value> {
     ensure!(
         matches!(
@@ -604,7 +753,9 @@ pub fn report(db: &Connection, s: &Scope, token: &str, result: &str) -> Result<V
         "invalid result"
     );
     let changed = db.execute(
-        "UPDATE attempts SET result=? WHERE task=? AND role=? AND token=? AND result='pending'",
+        "UPDATE attempts SET result=?1 WHERE task=?2 AND role=?3 AND token=?4 AND result='pending'
+         AND (?1<>'success' OR NOT EXISTS(
+             SELECT 1 FROM dispatch_claims WHERE token=?4 AND worker_session IS NULL))",
         params![result, s.key(), s.role, token],
     )?;
     ensure!(changed == 1, "unknown or closed reservation");

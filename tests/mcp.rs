@@ -211,7 +211,9 @@ fn lists_tools_and_rejects_invalid_tool_arguments() {
     assert_eq!(
         names,
         [
+            "route_bind_worker",
             "route_catalog",
+            "route_claim_dispatch",
             "route_correct_terminal",
             "route_doctor",
             "route_plan_review_round",
@@ -242,7 +244,10 @@ fn lists_tools_and_rejects_invalid_tool_arguments() {
         }),
     ));
     ok(server.tool("route_catalog", json!({})));
-    ok(server.tool("route_doctor", json!({})));
+    assert_eq!(
+        ok(server.tool("route_doctor", json!({})))["dispatch_claims"],
+        true
+    );
     error(server.tool(
         "route_status",
         json!({"scope": scope(dir.path()), "db": "other"}),
@@ -1230,6 +1235,178 @@ fn concurrent_servers_cannot_reserve_the_same_task() {
     error(failure["result"].clone());
     let history = ok(first.tool("route_status", json!({"scope": scope})));
     assert_eq!(history["attempts"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn reconciles_an_interrupted_dispatch_without_a_worker_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let db = repo.join("router.sqlite");
+    let scope = json!({"client":"opencode", "repo":repo, "session":"s", "task":"t", "role":"c2"});
+    let mut server = Server::start(&db);
+    let mut reserve = selection(&scope, false);
+    reserve["dispatch_managed"] = json!(true);
+    error(server.tool("route_select", reserve.clone()));
+    reserve["reserve"] = json!(true);
+    let reserved = ok(server.tool("route_select", reserve));
+    let claim = json!({"scope":scope, "attempt":1, "profile":reserved["profile"]});
+    assert_eq!(
+        ok(server.tool("route_claim_dispatch", claim.clone()))["claimed"],
+        true
+    );
+
+    let mut reconcile = json!({"scope":scope, "token":reserved["token"], "result":"blocked_terminal",
+                               "terminated":true, "effects_checked":false});
+    error(server.tool("route_reconcile", reconcile.clone()));
+    let status = json!({"scope": scope});
+    assert_eq!(
+        ok(server.tool("route_status", status.clone()))["attempts"][0]["result"],
+        "pending"
+    );
+    reconcile["effects_checked"] = json!(true);
+    ok(server.tool("route_reconcile", reconcile));
+    let history = ok(server.tool("route_status", status));
+    assert_eq!(history["attempts"][0]["result"], "blocked_terminal");
+    assert_eq!(history["attempts"][0]["dispatch"], json!({"claimed":true}));
+    error(server.tool("route_claim_dispatch", claim));
+}
+
+#[test]
+fn cli_and_mcp_share_one_durable_dispatch_claim_and_worker_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let db = repo.join("router.sqlite");
+    let scope = json!({"client":"opencode", "repo":repo, "session":"s", "task":"t", "role":"c3"});
+    let mut server = Server::start(&db);
+    let mut select = selection(&scope, true);
+    select["dispatch_managed"] = json!(true);
+    select["available"] = json!(["gpt-6.2-sol", "claude-sonnet-5.5"]);
+    let reserved = ok(server.tool("route_select", select.clone()));
+    let attempt = reserved["attempt"].as_u64().unwrap().to_string();
+    let profile = reserved["profile"].as_str().unwrap();
+    let token = &reserved["token"];
+    let claim = json!({"scope": scope, "attempt": 1, "profile": profile});
+    let binding = json!({"scope": scope, "attempt": 1, "worker_session": "child-1"});
+    let success = json!({"scope": scope, "token": token, "result": "success"});
+    let status = json!({"scope": scope});
+
+    assert_eq!(
+        ok(server.tool("route_status", status.clone()))["attempts"][0]["dispatch"],
+        json!({"claimed":false})
+    );
+    error(server.tool("route_bind_worker", binding.clone()));
+    error(server.tool("route_report", success.clone()));
+    for (field, wrong) in [
+        ("client", "codex"),
+        ("session", "other-session"),
+        ("task", "other-task"),
+        ("role", "c2"),
+    ] {
+        let mut incorrect = claim.clone();
+        incorrect["scope"][field] = json!(wrong);
+        error(server.tool("route_claim_dispatch", incorrect));
+    }
+    let mut incorrect = claim.clone();
+    incorrect["scope"]["repo"] = json!(repo.parent().unwrap());
+    error(server.tool("route_claim_dispatch", incorrect));
+    for (field, wrong) in [
+        ("token", json!("wrong-token")),
+        ("profile", json!("wrong-profile")),
+        ("attempt", json!(2)),
+    ] {
+        let mut incorrect = claim.clone();
+        incorrect[field] = wrong;
+        error(server.tool("route_claim_dispatch", incorrect));
+    }
+
+    let cli = Command::new(BIN)
+        .arg("--db")
+        .arg(&db)
+        .args(["claim-dispatch", "--repo"])
+        .arg(repo)
+        .args([
+            "--client",
+            "opencode",
+            "--session",
+            "s",
+            "--task",
+            "t",
+            "--role",
+            "c3",
+            "--attempt",
+            &attempt,
+            "--profile",
+            profile,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mcp_claim = ok(server.tool("route_claim_dispatch", claim.clone()));
+    let output = cli.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli_claim: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_ne!(cli_claim["claimed"], mcp_claim["claimed"]);
+    assert_eq!(cli_claim["attempt"], 1);
+    assert_eq!(mcp_claim["attempt"], 1);
+
+    drop(server);
+    let mut server = Server::start(&db);
+    assert_eq!(
+        ok(server.tool("route_claim_dispatch", claim.clone())),
+        json!({"attempt":1,"claimed":false})
+    );
+    assert_eq!(
+        ok(server.tool("route_status", status.clone()))["attempts"][0]["dispatch"],
+        json!({"claimed":true})
+    );
+    error(server.tool("route_report", success));
+    let mut invalid_binding = binding.clone();
+    invalid_binding["worker_session"] = json!("s");
+    error(server.tool("route_bind_worker", invalid_binding));
+    let receipt = ok(server.tool("route_bind_worker", binding.clone()));
+    assert_eq!(receipt, json!({"attempt":1,"worker_session":"child-1"}));
+    assert_eq!(
+        ok(server.tool("route_bind_worker", binding.clone())),
+        receipt
+    );
+    let mut conflicting = binding.clone();
+    conflicting["worker_session"] = json!("child-2");
+    error(server.tool("route_bind_worker", conflicting));
+    assert_eq!(
+        ok(server.tool("route_status", status.clone()))["attempts"][0]["dispatch"],
+        json!({"claimed":true,"worker_session":"child-1"})
+    );
+
+    ok(server.tool(
+        "route_reconcile",
+        json!({"scope":scope, "token":token, "result":"timeout",
+               "terminated":true, "effects_checked":true}),
+    ));
+    error(server.tool("route_claim_dispatch", claim));
+    select["reconciled"] = json!(true);
+    let next = ok(server.tool("route_select", select));
+    assert_eq!(next["attempt"], 2);
+    ok(server.tool(
+        "route_claim_dispatch",
+        json!({"scope":scope, "attempt":2, "token":next["token"], "profile":next["profile"]}),
+    ));
+    let mut binding = binding;
+    binding["attempt"] = json!(2);
+    error(server.tool("route_bind_worker", binding.clone()));
+    binding["worker_session"] = json!("child-2");
+    ok(server.tool("route_bind_worker", binding));
+    ok(server.tool(
+        "route_report",
+        json!({"scope":scope, "token":next["token"], "result":"success"}),
+    ));
+    let history = ok(server.tool("route_status", status));
+    assert_eq!(history["attempts"][0]["result"], "timeout");
+    assert_eq!(history["attempts"][1]["result"], "success");
 }
 
 #[test]
