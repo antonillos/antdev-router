@@ -1,0 +1,25 @@
+README.md
+  s_0a06f7be535a24::t_47d101fd0c6ca2 53
+REFERENCE.md
+  s_0a06f7be535a24::t_0c847e36c26bc4 43
+src/main.rs
+  s_0a06f7be535a24::t_3afa29d84252de 118
+src/mcp.rs
+  s_0a06f7be535a24::t_8ffb740077688a 407
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "aaeafb929af5716e9cd06dae254d60a875d56dac",
+  "prompts": {},
+  "sessions": {
+    "s_0a06f7be535a24": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c65e-3ed7-7c60-b287-50b44343e854",
+        "model": "unknown"
+      },
+      "human_author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
