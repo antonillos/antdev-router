@@ -404,7 +404,7 @@ impl Router {
         })
     }
 
-    #[tool(description = "Resume a corrected review blocker once without reserving a launch")]
+    #[tool(description = "Resume once after review or a development decision without reserving")]
     fn route_resume(&self, Parameters(input): Parameters<Resume>) -> CallToolResult {
         self.with_db(|db| {
             let scope = input.scope.resolve(&self.catalog)?;

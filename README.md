@@ -50,7 +50,7 @@ Configure your client to run `antdev-router mcp` over stdio. Use the same databa
 | Check the setup and available routes | `route_doctor`, `route_catalog` |
 | Preview or reserve a model and record the outcome | `route_select`, `route_report` |
 | Inspect or recover a pending attempt | `route_status`, `route_reconcile` |
-| Resume a corrected review blocker | `route_resume` |
+| Resume a resolved review or development decision blocker | `route_resume` |
 | Recover a verified pre-upgrade review block with explicit approval | `route_recover_legacy` |
 | Record a trusted supervisor's per-attempt terminal classification correction | `route_correct_terminal` |
 | Read scoped terminal correction attestations without tokens or private evidence | `route_terminal_correction_history` |

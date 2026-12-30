@@ -115,7 +115,7 @@ enum Command {
         #[arg(long)]
         effects_checked: bool,
     },
-    /// Resume a corrected review blocker without reserving a launch.
+    /// Resume a resolved review or development decision blocker without reserving a launch.
     Resume {
         #[command(flatten)]
         scope: Identity,
