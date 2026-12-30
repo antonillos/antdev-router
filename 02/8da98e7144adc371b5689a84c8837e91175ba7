@@ -1,0 +1,21 @@
+src/main.rs
+  s_f225abeaf379f9::t_31b111765365fd 5-7,75-99,204-206,217-218,288,290-307,309-311,319-336
+tests/mcp.rs
+  s_f225abeaf379f9::t_63b87f181ad2c0 214,216,247-250,1240-1411
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "028da98e7144adc371b5689a84c8837e91175ba7",
+  "prompts": {},
+  "sessions": {
+    "s_f225abeaf379f9": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c714-89e4-7312-bc2c-cf7cb11f1061",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "antonillos <305277+antonillos@users.noreply.github.com>"
+    }
+  }
+}
