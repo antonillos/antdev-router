@@ -58,7 +58,7 @@ fn overlaps(left: &[String], right: &[String]) -> bool {
     })
 }
 
-pub(crate) fn plan(input: ReviewRound) -> Result<Vec<Assignment>> {
+fn validate(input: &ReviewRound) -> Result<()> {
     ensure!(input.max_parallel > 0, "max_parallel must be positive");
     let mut ids = HashSet::new();
     for finding in &input.findings {
@@ -80,6 +80,52 @@ pub(crate) fn plan(input: ReviewRound) -> Result<Vec<Assignment>> {
             "finding dependencies must name other findings"
         );
     }
+    Ok(())
+}
+
+fn schedule_wave(
+    ready: Vec<&Finding>,
+    max_parallel: usize,
+    previous_wave: &[String],
+) -> Vec<Assignment> {
+    let mut wave: Vec<Assignment> = Vec::new();
+    for finding in ready {
+        if finding.complexity == Complexity::C0 {
+            let other_conflict = wave.iter().any(|group| {
+                group.complexity != Complexity::C0 && overlaps(&group.paths, &finding.paths)
+            });
+            if !other_conflict
+                && let Some(group) = wave
+                    .iter_mut()
+                    .find(|group| group.complexity == Complexity::C0)
+            {
+                group.finding_ids.push(finding.id.clone());
+                let paths: BTreeSet<_> =
+                    group.paths.iter().chain(&finding.paths).cloned().collect();
+                group.paths = paths.into_iter().collect();
+                continue;
+            }
+        }
+        if wave.len() >= max_parallel
+            || wave
+                .iter()
+                .any(|group| overlaps(&group.paths, &finding.paths))
+        {
+            continue;
+        }
+        wave.push(Assignment {
+            id: String::new(),
+            finding_ids: vec![finding.id.clone()],
+            complexity: finding.complexity,
+            paths: finding.paths.clone(),
+            depends_on: previous_wave.to_vec(),
+        });
+    }
+    wave
+}
+
+pub(crate) fn plan(input: ReviewRound) -> Result<Vec<Assignment>> {
+    validate(&input)?;
 
     let mut remaining: Vec<&Finding> = input.findings.iter().collect();
     let mut completed = HashSet::new();
@@ -94,39 +140,7 @@ pub(crate) fn plan(input: ReviewRound) -> Result<Vec<Assignment>> {
             .collect();
         ensure!(!ready.is_empty(), "finding dependencies contain a cycle");
 
-        let mut wave: Vec<Assignment> = Vec::new();
-        for finding in ready {
-            if finding.complexity == Complexity::C0 {
-                let other_conflict = wave.iter().any(|group| {
-                    group.complexity != Complexity::C0 && overlaps(&group.paths, &finding.paths)
-                });
-                if !other_conflict
-                    && let Some(group) = wave
-                        .iter_mut()
-                        .find(|group| group.complexity == Complexity::C0)
-                {
-                    group.finding_ids.push(finding.id.clone());
-                    let paths: BTreeSet<_> =
-                        group.paths.iter().chain(&finding.paths).cloned().collect();
-                    group.paths = paths.into_iter().collect();
-                    continue;
-                }
-            }
-            if wave.len() >= input.max_parallel
-                || wave
-                    .iter()
-                    .any(|group| overlaps(&group.paths, &finding.paths))
-            {
-                continue;
-            }
-            wave.push(Assignment {
-                id: String::new(),
-                finding_ids: vec![finding.id.clone()],
-                complexity: finding.complexity,
-                paths: finding.paths.clone(),
-                depends_on: previous_wave.clone(),
-            });
-        }
+        let wave = schedule_wave(ready, input.max_parallel, &previous_wave);
         // Every selected assignment in this wave waits for the entire preceding wave.
         previous_wave.clear();
         for mut assignment in wave {

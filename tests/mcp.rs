@@ -163,6 +163,204 @@ fn scope(repo: &Path) -> Value {
     json!({"client": "codex", "session": "s", "repo": repo, "task": "t", "role": "commit"})
 }
 
+fn prepare(server: &mut Server, scope: &Value) -> Value {
+    server.tool(
+        "route_prepare_dispatch",
+        json!({"scope": scope, "available": ["gpt-6.1-terra", "gpt-6.2-sol"]}),
+    )
+}
+
+fn confirmation(scope: &Value, receipt: &Value, worker: &str) -> Value {
+    json!({"scope": scope, "attempt": receipt["attempt"], "token": receipt["token"], "worker_session": worker})
+}
+
+#[test]
+fn compound_opencode_dispatch_uses_the_native_claim_and_returns_updated_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(&dir.path().join("router.sqlite"));
+    let scope =
+        json!({"client":"opencode", "repo":dir.path(), "session":"s", "task":"t", "role":"c2"});
+    let receipt = ok(prepare(&mut server, &scope));
+    let marker: Value = serde_json::from_str(
+        receipt["dispatch_header"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("ANTDEV_DISPATCH ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        marker,
+        json!({"repo":dir.path().canonicalize().unwrap(), "task":"t", "role":"c2", "attempt":1})
+    );
+    error(prepare(&mut server, &scope));
+
+    let binding = confirmation(&scope, &receipt, "native-child");
+    let result = json!({"scope":scope, "token":receipt["token"], "result":"success"});
+    error(server.tool("route_confirm_dispatch", binding.clone()));
+    error(server.tool("route_complete_assignment", result.clone()));
+    let claim = json!({"scope":scope, "attempt":1, "profile":receipt["profile"]});
+    assert_eq!(
+        ok(server.tool("route_claim_dispatch", claim.clone()))["claimed"],
+        true
+    );
+    assert_eq!(
+        ok(server.tool("route_claim_dispatch", claim))["claimed"],
+        false
+    );
+    let confirmed = ok(server.tool("route_confirm_dispatch", binding.clone()));
+    assert_eq!(
+        confirmed["attempts"][0]["dispatch"],
+        json!({"claimed":true,"worker_session":"native-child"})
+    );
+    assert_eq!(
+        ok(server.tool("route_confirm_dispatch", binding)),
+        confirmed
+    );
+    let completed = ok(server.tool("route_complete_assignment", result.clone()));
+    assert_eq!(completed["result"], "success");
+    assert_eq!(completed["attempts"][0]["result"], "success");
+    error(server.tool("route_complete_assignment", result));
+}
+
+#[test]
+fn compound_codex_dispatch_preserves_exact_worker_ids_in_each_parent_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("router.sqlite");
+    let mut server = Server::start(&db);
+    let mut other_connection = Server::start(&db);
+    let mut scope = scope(dir.path());
+    let receipt = ok(prepare(&mut server, &scope));
+    error(prepare(&mut other_connection, &scope));
+    assert!(receipt.get("dispatch_header").is_none());
+    assert_eq!(receipt["model"], "gpt-6.1-terra");
+    assert_eq!(receipt["effort"], "low");
+    let binding = confirmation(&scope, &receipt, "/root/worker");
+    let mut invalid = binding.clone();
+    invalid["token"] = json!("foreign");
+    error(server.tool("route_confirm_dispatch", invalid));
+    let confirmed = ok(server.tool("route_confirm_dispatch", binding));
+    assert_eq!(
+        confirmed["attempts"][0]["dispatch"]["worker_session"],
+        "/root/worker"
+    );
+
+    scope["task"] = json!("other-task");
+    let receipt = ok(prepare(&mut server, &scope));
+    error(server.tool(
+        "route_confirm_dispatch",
+        confirmation(&scope, &receipt, "/root/worker"),
+    ));
+    let blocked = json!({"scope":scope,"token":receipt["token"],"result":"provider-error"});
+    let completed = ok(server.tool("route_complete_assignment", blocked));
+    assert_eq!(completed["attempts"][0]["result"], "provider-error");
+    let retry = json!({"scope": scope, "available": ["gpt-6.1-terra", "gpt-6.2-sol"]});
+    error(other_connection.tool("route_prepare_dispatch", retry.clone()));
+    let mut reconciled = retry;
+    reconciled["reconciled"] = json!(true);
+    let receipt = ok(other_connection.tool("route_prepare_dispatch", reconciled));
+    assert_eq!(receipt["attempt"], 2);
+    assert_eq!(receipt["model"], "gpt-6.2-sol");
+
+    scope["session"] = json!("other-session");
+    let receipt = ok(prepare(&mut other_connection, &scope));
+    let confirmed = ok(other_connection.tool(
+        "route_confirm_dispatch",
+        confirmation(&scope, &receipt, "/root/worker"),
+    ));
+    assert_eq!(confirmed["worker_session"], "/root/worker");
+}
+
+#[test]
+fn checkpoints_are_persistent_scoped_and_versioned_across_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("router.sqlite");
+    let scope = json!({"client":"codex","session":"s","repo":dir.path()});
+    let lookup = json!({"scope":scope});
+    let mut writer = Server::start(&db);
+    let mut reader = Server::start(&db);
+    let missing = json!({"version":0,"checkpoint":null});
+    assert_eq!(
+        ok(reader.tool("route_get_checkpoint", lookup.clone())),
+        missing
+    );
+    let checkpoint = json!({
+        "authorization_refs":["event:42"],
+        "decision_refs":["issue:8"],
+        "worktree":{"path":dir.path(),"head":"abc123","snapshot":"v1:reviewed"},
+        "progress":["built"],
+        "pending_checks":["integration"],
+        "assignments":[{"task":"task 1","role":"c2","attempt":1}],
+        "delivery":{"kind":"pull-request","destination":"owner/repo#8"}
+    });
+    let mut save = json!({"scope":scope,"expected_version":1,"checkpoint":checkpoint});
+    error(writer.tool("route_save_checkpoint", save.clone()));
+    save["expected_version"] = json!(0);
+    let first = ok(writer.tool("route_save_checkpoint", save.clone()));
+    assert_eq!(first, json!({"version":1,"checkpoint":checkpoint}));
+    let conflict = reader.tool("route_save_checkpoint", save.clone());
+    error(conflict.clone());
+    assert_eq!(conflict["structuredContent"]["code"], "checkpoint_conflict");
+    assert_eq!(
+        ok(reader.tool("route_get_checkpoint", lookup.clone())),
+        first
+    );
+    save["expected_version"] = json!(1);
+    save["checkpoint"]["progress"] = json!(["tested"]);
+    let second = ok(reader.tool("route_save_checkpoint", save));
+    assert_eq!(second["version"], 2);
+    drop(writer);
+    drop(reader);
+
+    let mut restarted = Server::start(&db);
+    let mut other_scope = lookup.clone();
+    other_scope["scope"]["session"] = json!("s2");
+    assert_eq!(
+        ok(restarted.tool("route_get_checkpoint", other_scope)),
+        missing
+    );
+    let mut other_scope = lookup.clone();
+    other_scope["scope"]["client"] = json!("opencode");
+    assert_eq!(
+        ok(restarted.tool("route_get_checkpoint", other_scope)),
+        missing
+    );
+    let other_repo = tempfile::tempdir().unwrap();
+    let mut other_scope = lookup.clone();
+    other_scope["scope"]["repo"] = json!(other_repo.path());
+    assert_eq!(
+        ok(restarted.tool("route_get_checkpoint", other_scope)),
+        missing
+    );
+    assert_eq!(ok(restarted.tool("route_get_checkpoint", lookup)), second);
+}
+
+#[test]
+fn checkpoint_schema_rejects_raw_fields_and_unbounded_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(&dir.path().join("router.sqlite"));
+    let scope = json!({"client":"codex","session":"s","repo":dir.path()});
+    for checkpoint in [
+        json!({"token":"secret"}),
+        json!({"progress":["a\nb"]}),
+        json!({"progress":["x".repeat(513)]}),
+        json!({"progress":vec!["x".repeat(512); 17]}),
+        json!({"worktree":{"path":"relative","head":"abc123"}}),
+        json!({"assignments":[{"task":"t","role":"commit","attempt":0}]}),
+    ] {
+        error(server.tool(
+            "route_save_checkpoint",
+            json!({
+                "scope":scope,"expected_version":0,"checkpoint":checkpoint
+            }),
+        ));
+    }
+    assert_eq!(
+        ok(server.tool("route_get_checkpoint", json!({"scope":scope})))["version"],
+        0
+    );
+}
+
 fn selection(scope: &Value, reserve: bool) -> Value {
     json!({"scope": scope, "available": ["gpt-6.1-terra", "gpt-6.2-sol"], "reserve": reserve})
 }
@@ -214,13 +412,18 @@ fn lists_tools_and_rejects_invalid_tool_arguments() {
             "route_bind_worker",
             "route_catalog",
             "route_claim_dispatch",
+            "route_complete_assignment",
+            "route_confirm_dispatch",
             "route_correct_terminal",
             "route_doctor",
+            "route_get_checkpoint",
             "route_plan_review_round",
+            "route_prepare_dispatch",
             "route_reconcile",
             "route_recover_legacy",
             "route_report",
             "route_resume",
+            "route_save_checkpoint",
             "route_select",
             "route_status",
             "route_terminal_correction_history"

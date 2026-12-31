@@ -1,14 +1,19 @@
+#[path = "checkpoint.rs"]
+mod checkpoint;
+
 use crate::{
     Cli, history_repo, load_catalog, open_db,
     review_plan::{self, ReviewRound},
 };
 use antdev_router::{
     Catalog, LegacyRecovery, OPENCHAMBER_SETTINGS_ERROR, Scope, TerminalCorrection, bind_worker,
-    catalog_view, claim_dispatch, correct_terminal, init, recover_legacy, report, resume,
-    select_with_dispatch, status, terminal_correction_history,
+    catalog_view, claim_dispatch, complete_assignment, confirm_dispatch, correct_terminal, init,
+    prepare_dispatch, recover_legacy, report, resume, select_with_dispatch, status,
+    terminal_correction_history,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use checkpoint::{CheckpointLookup, CheckpointSave};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
@@ -91,6 +96,32 @@ struct Selection {
     reconciled: bool,
     #[serde(default)]
     dispatch_managed: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PrepareDispatch {
+    scope: Identity,
+    available: Vec<String>,
+    #[serde(default)]
+    reconciled: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ConfirmDispatch {
+    scope: Identity,
+    attempt: u32,
+    token: String,
+    worker_session: String,
+}
+
+fn validate_available(available: &[String]) -> Result<()> {
+    ensure!(
+        !available.is_empty() && available.iter().all(|id| !id.trim().is_empty()),
+        "available must contain nonempty model IDs"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -258,6 +289,9 @@ fn public_error_code(message: &str) -> Option<&'static str> {
         "dispatch_managed requires reserve",
         "dispatch requires an OpenCode development scope",
         "invalid worker session",
+        "invalid checkpoint scope",
+        "invalid checkpoint data",
+        "invalid checkpoint version",
     ];
     const PUBLIC_ERRORS: &[(&str, &str)] = &[
         ("unknown route", "unknown_route"),
@@ -282,6 +316,7 @@ fn public_error_code(message: &str) -> Option<&'static str> {
         ),
         ("conflicting terminal correction", "correction_conflict"),
         ("no eligible model", "no_eligible_model"),
+        ("stale checkpoint version", "checkpoint_conflict"),
         (OPENCHAMBER_SETTINGS_ERROR, "invalid_openchamber_settings"),
     ];
     if INVALID_ARGUMENTS.contains(&message) {
@@ -319,11 +354,7 @@ impl Router {
     #[tool(description = "Preview an eligible model or atomically reserve one launch")]
     fn route_select(&self, Parameters(input): Parameters<Selection>) -> CallToolResult {
         self.with_db(|db| {
-            ensure!(
-                !input.available.is_empty()
-                    && input.available.iter().all(|id| !id.trim().is_empty()),
-                "available must contain nonempty model IDs"
-            );
+            validate_available(&input.available)?;
             ensure!(
                 !input.reconciled || input.reserve,
                 "reconciled requires reserve"
@@ -340,6 +371,66 @@ impl Router {
                 input.dispatch_managed,
             )
         })
+    }
+
+    #[tool(
+        description = "Atomically reserve one launch and return its exact dispatch instructions"
+    )]
+    fn route_prepare_dispatch(
+        &self,
+        Parameters(input): Parameters<PrepareDispatch>,
+    ) -> CallToolResult {
+        self.with_db(|db| {
+            validate_available(&input.available)?;
+            let scope = input.scope.resolve(&self.catalog)?;
+            let route = &self.catalog[&scope.client][&scope.role];
+            prepare_dispatch(db, &scope, route, &input.available, input.reconciled)
+        })
+    }
+
+    #[tool(
+        description = "Bind the actual worker to a claimed reservation and read updated attempts"
+    )]
+    fn route_confirm_dispatch(
+        &self,
+        Parameters(input): Parameters<ConfirmDispatch>,
+    ) -> CallToolResult {
+        self.with_db(|db| {
+            let scope = input.scope.resolve(&self.catalog)?;
+            confirm_dispatch(
+                db,
+                &scope,
+                input.attempt,
+                &input.token,
+                &input.worker_session,
+            )
+        })
+    }
+
+    #[tool(description = "Record a verified outcome once and read updated attempts")]
+    fn route_complete_assignment(&self, Parameters(input): Parameters<Report>) -> CallToolResult {
+        self.with_db(|db| {
+            let scope = input.scope.resolve(&self.catalog)?;
+            complete_assignment(db, &scope, &input.token, input.result.as_str())
+        })
+    }
+
+    #[tool(
+        description = "Save private operational references with a checkpoint version precondition"
+    )]
+    fn route_save_checkpoint(
+        &self,
+        Parameters(input): Parameters<CheckpointSave>,
+    ) -> CallToolResult {
+        self.with_db(|db| checkpoint::save(db, &self.catalog, input))
+    }
+
+    #[tool(description = "Read the current private checkpoint for the exact supervisor session")]
+    fn route_get_checkpoint(
+        &self,
+        Parameters(input): Parameters<CheckpointLookup>,
+    ) -> CallToolResult {
+        self.with_db(|db| checkpoint::get(db, &self.catalog, input))
     }
 
     #[tool(description = "Atomically grant permission to dispatch an exact managed attempt once")]

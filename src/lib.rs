@@ -177,11 +177,15 @@ pub struct Scope {
 }
 impl Scope {
     fn session_key(&self) -> String {
-        json!([self.client, self.repo, self.session]).to_string()
+        session_key(&self.client, &self.repo, &self.session)
     }
     fn key(&self) -> String {
         json!([self.session_key(), self.task]).to_string()
     }
+}
+
+pub fn session_key(client: &str, repo: &str, session: &str) -> String {
+    json!([client, repo, session]).to_string()
 }
 
 pub fn init(db: &Connection) -> Result<()> {
@@ -240,11 +244,20 @@ fn create_schema(db: &Connection) -> Result<()> {
             supervisor_id INTEGER NOT NULL, evidence_id INTEGER NOT NULL,
             recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY(task,n));
+        CREATE TABLE IF NOT EXISTS supervisor_checkpoints (
+            session TEXT PRIMARY KEY NOT NULL,
+            version INTEGER NOT NULL CHECK(version > 0),
+            checkpoint TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS dispatch_claims (
             token TEXT PRIMARY KEY NOT NULL,
             profile TEXT NOT NULL,
             claimed INTEGER NOT NULL DEFAULT 0,
-            worker_session TEXT UNIQUE);",
+            worker_session TEXT UNIQUE);
+        CREATE TABLE IF NOT EXISTS supervisor_workers (
+            token TEXT PRIMARY KEY NOT NULL,
+            parent_session TEXT NOT NULL,
+            worker_session TEXT NOT NULL,
+            UNIQUE(parent_session,worker_session));",
     )?;
     Ok(())
 }
@@ -257,9 +270,10 @@ fn history(db: &Connection, s: &Scope, include_corrections: bool) -> Result<Vec<
     let mut stmt = db.prepare(
         "SELECT a.n,role,model,token,result,coalesce(a.evidence,b.evidence),b.cause,b.token IS NOT NULL,
            EXISTS(SELECT 1 FROM terminal_corrections c WHERE c.task=a.task AND c.n=a.n),provider,
-           d.claimed,d.worker_session
+           d.claimed,coalesce(d.worker_session,w.worker_session)
          FROM attempts a LEFT JOIN legacy_blocks b USING(token)
-         LEFT JOIN dispatch_claims d USING(token) WHERE a.task=? ORDER BY a.n",
+         LEFT JOIN dispatch_claims d USING(token)
+         LEFT JOIN supervisor_workers w USING(token) WHERE a.task=? ORDER BY a.n",
     )?;
     let rows = stmt.query_map([s.key()], |r| {
         let mut item = json!({"attempt":r.get::<_,i64>(0)?,"role":r.get::<_,String>(1)?,"model":r.get::<_,String>(2)?,"token":r.get::<_,String>(3)?,"result":r.get::<_,String>(4)?});
@@ -530,15 +544,36 @@ pub fn select_with_dispatch(
         ensure!(reserve, "dispatch_managed requires reserve");
         ensure_dispatch_scope(s)?;
     }
-    select_attempt(
-        db,
-        s,
-        route,
-        available,
-        reserve,
-        reconciled,
-        dispatch_managed,
-    )
+    let dispatch = dispatch_managed.then_some(Dispatch::NativeClaim);
+    select_attempt(db, s, route, available, reserve, reconciled, dispatch)
+}
+
+#[derive(Clone, Copy)]
+enum Dispatch {
+    NativeClaim,
+    Supervisor,
+}
+
+pub fn prepare_dispatch(
+    db: &mut Connection,
+    s: &Scope,
+    route: &Route,
+    available: &[String],
+    reconciled: bool,
+) -> Result<Value> {
+    let dispatch = if native_dispatch_scope(s) {
+        Dispatch::NativeClaim
+    } else {
+        Dispatch::Supervisor
+    };
+    let mut receipt = select_attempt(db, s, route, available, true, reconciled, Some(dispatch))?;
+    if matches!(dispatch, Dispatch::NativeClaim) {
+        let marker = json!({
+            "repo": s.repo, "task": s.task, "role": s.role, "attempt": receipt["attempt"]
+        });
+        receipt["dispatch_header"] = json!(format!("ANTDEV_DISPATCH {marker}"));
+    }
+    Ok(receipt)
 }
 
 fn select_attempt(
@@ -548,14 +583,14 @@ fn select_attempt(
     available: &[String],
     reserve: bool,
     reconciled: bool,
-    dispatch_managed: bool,
+    dispatch: Option<Dispatch>,
 ) -> Result<Value> {
     let hidden = selection_hidden_models(&s.client)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let history = history(&tx, s, true)?;
     ensure_selection_retryable(&history, s, reserve, reconciled)?;
     let c = eligible_choice(&tx, s, route, available, &history, &hidden)?;
-    let out = selection_receipt(&tx, s, c, history.len(), reserve, dispatch_managed)?;
+    let out = selection_receipt(&tx, s, c, history.len(), reserve, dispatch)?;
     tx.commit()?;
     Ok(out)
 }
@@ -566,7 +601,7 @@ fn selection_receipt(
     c: &Choice,
     prior_attempts: usize,
     reserve: bool,
-    dispatch_managed: bool,
+    dispatch: Option<Dispatch>,
 ) -> Result<Value> {
     let n = i64::try_from(prior_attempts)? + 1;
     let mut out = serde_json::to_value(c)?;
@@ -578,10 +613,10 @@ fn selection_receipt(
             params![s.key(), s.session_key(), s.role, n, c.model, c.provider],
             |r| r.get(0),
         )?;
-        if dispatch_managed {
+        if let Some(dispatch) = dispatch {
             tx.execute(
-                "INSERT INTO dispatch_claims(token,profile) VALUES(?,?)",
-                params![token, c.profile],
+                "INSERT INTO dispatch_claims(token,profile,claimed) VALUES(?,?,?)",
+                params![token, c.profile, matches!(dispatch, Dispatch::Supervisor)],
             )?;
         }
         out["token"] = json!(token);
@@ -649,9 +684,13 @@ fn quarantined(tx: &Connection, s: &Scope, c: &Choice, legacy: &str) -> Result<b
     )?)
 }
 
+fn native_dispatch_scope(s: &Scope) -> bool {
+    s.client == "opencode" && matches!(s.role.as_str(), "c0" | "c1" | "c2" | "c3")
+}
+
 fn ensure_dispatch_scope(s: &Scope) -> Result<()> {
     ensure!(
-        s.client == "opencode" && matches!(s.role.as_str(), "c0" | "c1" | "c2" | "c3"),
+        native_dispatch_scope(s),
         "dispatch requires an OpenCode development scope"
     );
     Ok(())
@@ -664,6 +703,7 @@ pub fn claim_dispatch(
     token: Option<&str>,
     profile: &str,
 ) -> Result<Value> {
+    ensure_dispatch_scope(s)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let reservation = pending_dispatch(&tx, s, attempt, token)?;
     let claimed = tx
@@ -699,24 +739,77 @@ pub fn bind_worker(
     token: Option<&str>,
     worker_session: &str,
 ) -> Result<Value> {
+    ensure_dispatch_scope(s)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let receipt = bind_claimed_worker(&tx, s, attempt, token, worker_session)?;
+    tx.commit()?;
+    Ok(receipt)
+}
+
+pub fn confirm_dispatch(
+    db: &mut Connection,
+    s: &Scope,
+    attempt: u32,
+    token: &str,
+    worker_session: &str,
+) -> Result<Value> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut receipt = bind_claimed_worker(&tx, s, attempt, Some(token), worker_session)?;
+    receipt["attempts"] = json!(status(&tx, s)?);
+    tx.commit()?;
+    Ok(receipt)
+}
+
+fn bind_claimed_worker(
+    tx: &Connection,
+    s: &Scope,
+    attempt: u32,
+    token: Option<&str>,
+    worker_session: &str,
+) -> Result<Value> {
     ensure!(
         !worker_session.trim().is_empty() && worker_session != s.session,
         "invalid worker session"
     );
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let reservation = pending_dispatch(&tx, s, attempt, token)?;
-    let changed = tx.execute(
-        "UPDATE dispatch_claims SET worker_session=?2 WHERE token=?1 AND claimed=1
-         AND (worker_session IS NULL OR worker_session=?2)
-         AND NOT EXISTS(SELECT 1 FROM dispatch_claims WHERE worker_session=?2 AND token<>?1)",
-        params![reservation, worker_session],
-    )?;
+    let reservation = pending_dispatch(tx, s, attempt, token)?;
+    let changed = if native_dispatch_scope(s) {
+        bind_native_worker(tx, &reservation, worker_session)?
+    } else {
+        bind_supervisor_worker(tx, s, &reservation, worker_session)?
+    };
     ensure!(
         changed == 1,
         "dispatch claim unavailable or worker binding conflicts"
     );
-    tx.commit()?;
     Ok(json!({"attempt": attempt, "worker_session": worker_session}))
+}
+
+fn bind_native_worker(db: &Connection, token: &str, worker_session: &str) -> Result<usize> {
+    Ok(db.execute(
+        "UPDATE dispatch_claims SET worker_session=?2 WHERE token=?1 AND claimed=1
+         AND (worker_session IS NULL OR worker_session=?2)
+         AND NOT EXISTS(SELECT 1 FROM dispatch_claims WHERE worker_session=?2 AND token<>?1)",
+        params![token, worker_session],
+    )?)
+}
+
+fn bind_supervisor_worker(
+    db: &Connection,
+    s: &Scope,
+    token: &str,
+    worker_session: &str,
+) -> Result<usize> {
+    let parent_session = json!([s.client, s.session]).to_string();
+    Ok(db.execute(
+        "INSERT INTO supervisor_workers(token,parent_session,worker_session)
+         SELECT ?1,?2,?3 WHERE EXISTS (
+             SELECT 1 FROM dispatch_claims WHERE token=?1 AND claimed=1)
+         AND NOT EXISTS (
+             SELECT 1 FROM supervisor_workers WHERE parent_session=?2 AND worker_session=?3 AND token<>?1)
+         ON CONFLICT(token) DO UPDATE SET worker_session=excluded.worker_session
+         WHERE supervisor_workers.worker_session=excluded.worker_session",
+        params![token, parent_session, worker_session],
+    )?)
 }
 
 fn pending_dispatch(
@@ -725,7 +818,6 @@ fn pending_dispatch(
     attempt: u32,
     token: Option<&str>,
 ) -> Result<String> {
-    ensure_dispatch_scope(s)?;
     db.query_row(
         "SELECT a.token FROM attempts a JOIN dispatch_claims d USING(token)
          WHERE a.task=?1 AND a.session=?2 AND a.role=?3 AND a.n=?4 AND a.result='pending'
@@ -735,6 +827,19 @@ fn pending_dispatch(
     )
     .optional()?
     .ok_or_else(|| anyhow::anyhow!("unknown or closed managed reservation"))
+}
+
+pub fn complete_assignment(
+    db: &mut Connection,
+    s: &Scope,
+    token: &str,
+    result: &str,
+) -> Result<Value> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut receipt = report(&tx, s, token, result)?;
+    receipt["attempts"] = json!(status(&tx, s)?);
+    tx.commit()?;
+    Ok(receipt)
 }
 
 pub fn report(db: &Connection, s: &Scope, token: &str, result: &str) -> Result<Value> {
@@ -755,7 +860,8 @@ pub fn report(db: &Connection, s: &Scope, token: &str, result: &str) -> Result<V
     let changed = db.execute(
         "UPDATE attempts SET result=?1 WHERE task=?2 AND role=?3 AND token=?4 AND result='pending'
          AND (?1<>'success' OR NOT EXISTS(
-             SELECT 1 FROM dispatch_claims WHERE token=?4 AND worker_session IS NULL))",
+             SELECT 1 FROM dispatch_claims d LEFT JOIN supervisor_workers w USING(token)
+             WHERE d.token=?4 AND coalesce(d.worker_session,w.worker_session) IS NULL))",
         params![result, s.key(), s.role, token],
     )?;
     ensure!(changed == 1, "unknown or closed reservation");

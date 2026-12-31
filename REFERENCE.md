@@ -59,6 +59,24 @@ As soon as the runtime provides the actual worker session ID, run `bind-worker` 
 
 Status exposes `dispatch: {"claimed":false}` before the claim and `dispatch: {"claimed":true,"worker_session":"..."}` once the worker is known. A claimed attempt without a binding may have launched a worker. If the caller is interrupted, use status and the runtime to identify the worker and check its effects. If independently verified, record its session while the attempt is pending. Reconcile only once termination or absence of a worker and external effects are confirmed. If uncertain, keep the attempt pending. A claim is never reset, and a retry follows the usual outcome and budget rules.
 
+### Plan a review round through MCP
+
+Call `route_plan_review_round` with unique finding IDs, complexity `c0` through `c3`, repository-relative paths, dependency finding IDs, and a positive `max_parallel`. The planner groups eligible C0 findings and keeps conflicting paths or dependent work from running concurrently. Each assignment depends on the preceding wave. Use the resulting assignments to coordinate workers after verifying scope and obtaining any required approvals. Planning leaves reservations and checkpoints untouched.
+
+### Manage a supervised assignment through MCP
+
+Call `route_prepare_dispatch` once immediately before a launch. It reserves a pending attempt and returns the selected profile, provider, model, effort, attempt and private token. Interactive OpenCode development receives a token-free `dispatch_header` to place as the first assignment line. The native hook must successfully claim the attempt using that header before starting the worker. Other prepared routes use the supervisor to dispatch exactly once with the returned profile, model and effort. A repeated prepare against a pending task is rejected. Recover the attempt with `route_status` and reconcile uncertain launch effects with the runtime before any retry.
+
+Once the runtime supplies the actual worker identifier, call `route_confirm_dispatch` with the scope, attempt, token and exact `worker_session`. For Codex use the exact returned worker name, including any leading slash or parent path. An identifier can be bound only once within the same client and parent session. OpenCode native worker IDs are unique across native bindings. Confirmation preserves an identical binding while the attempt is pending and returns the updated attempt history. For interactive OpenCode development, confirmation requires the native claim.
+
+Call `route_complete_assignment` after verifying the outcome. It records the result and returns the updated history in the same transaction. Success requires a durable worker binding for a managed reservation. A repeat completion after closure is rejected. After an interrupted operation, use status to determine what persisted. Keep a pending attempt if launch or completion effects are uncertain. The existing reconciliation, model exclusions and launch budget apply to compound calls.
+
+### Save a supervisor checkpoint through MCP
+
+Use `route_get_checkpoint` with `scope` containing only `client`, `repo` and `session`. The repository must resolve to an existing canonical absolute directory. An absent checkpoint returns `{"version":0,"checkpoint":null}`. Use `route_save_checkpoint` with the same scope, the last observed `expected_version`, and the complete replacement `checkpoint`. Version zero creates the first checkpoint. Successful saves increment the version and return the stored checkpoint. An intervening save returns `checkpoint_conflict`. Read the latest checkpoint and reconcile it before a new save.
+
+Optional checkpoint fields are `authorization_refs`, `decision_refs`, `progress` and `pending_checks` (arrays of strings), `worktree` (`path`, `head`, optional `snapshot`), `assignments` (entries with `task`, `role` and positive integer `attempt`), and `delivery` (`kind` and `destination`). Unknown fields are rejected. The serialized checkpoint is limited to 8192 bytes and each string to 512 bytes. Strings must be nonblank and contain no control characters. A worktree path must be absolute. Keep checkpoints private and record only operational references and concise progress. Keep secrets, prompts and reservation tokens outside them. References require independent verification and confer no approval. Checkpoint saves are independent of attempt state.
+
 ### Recover a pre-upgrade review block
 
 Only a `blocked` result already present in the original SQLite schema at migration receives `legacy_blocked: true` in status. New reports, pending attempts closed after migration and previously migrated records without provenance stay ineligible. Never infer eligibility from a token, timestamp or result alone.
@@ -103,7 +121,7 @@ Launch the stdio server with `antdev-router mcp`. The client sends MCP requests 
 
 For a separate database or catalog, put `--db /absolute/path/to/attempts.sqlite` or `--config /absolute/path/to/routing.toml` in the server command. The CLI and MCP share reservations when they use the same persistent database and scope. Tools do not accept database or catalog paths. Use the same catalog for both interfaces. Keep the database and stdio connection private.
 
-All scoped tools take this `scope` object:
+Assignment-scoped tools take this `scope` object:
 
 ```json
 {"client":"codex","session":"demo","repo":"/absolute/checkout","task":"work-1","role":"c2"}
@@ -113,7 +131,13 @@ MCP requires an absolute repository path. The CLI accepts relative repository pa
 
 | Tool | Arguments | Structured result |
 | --- | --- | --- |
+| `route_plan_review_round` | `findings` (entries with `id`, `complexity`, `paths` and `depends_on`), positive `max_parallel` | `assignments` with assignment `id`, `finding_ids`, `complexity`, `paths` and prior-wave `depends_on` assignment IDs |
 | `route_select` | `scope`, `available` (array of model IDs), optional `reserve`, `reconciled` and `dispatch_managed` (default to false) | `profile`, `model`, `effort`, `provider`, `attempt`, and `token` only for a reservation |
+| `route_prepare_dispatch` | `scope`, `available`, optional `reconciled` (default `false`) | Reserved selection receipt, with `dispatch_header` for interactive OpenCode development |
+| `route_confirm_dispatch` | `scope`, `attempt`, `token`, `worker_session` | `attempt`, `worker_session` and updated `attempts` |
+| `route_complete_assignment` | `scope`, `token`, `result` | `result` and updated `attempts` |
+| `route_get_checkpoint` | Session `scope` (`client`, `repo`, `session`) | `version` and `checkpoint` |
+| `route_save_checkpoint` | Session `scope` (`client`, `repo`, `session`), `expected_version`, `checkpoint` | Incremented `version` and stored `checkpoint` |
 | `route_claim_dispatch` | `scope`, `attempt`, `profile`, optional `token` | `{"attempt":1,"claimed":true}` for the winning claim, or `claimed: false` on replay |
 | `route_bind_worker` | `scope`, `attempt`, `worker_session`, optional `token` | `{"attempt":1,"worker_session":"..."}` |
 | `route_report` | `scope`, `token`, `result` | `{"result":"success"}` for a successful worker outcome |
@@ -140,7 +164,7 @@ The default catalog returns:
 
 Call again with `reserve: true` before launch. Report each reservation once with its token. Valid results are `success`, `blocked`, `blocked_terminal`, `blocked_recoverable`, `provider-error`, `timeout`, `unavailable` and `rate-limit`. After a supervisor restart, use status to recover a pending token. Reconcile only after confirming worker termination and checking external effects. Reconciliation records an outcome for the existing attempt. It never resets the attempt budget or creates a new reservation. After a confirmed technical result and reconciliation of prior effects, use `reserve: true` and `reconciled: true` to reserve a retry.
 
-Tool failures set `isError: true` with `structuredContent` containing a stable `code` and a human-readable `message`. Codes are `invalid_arguments`, `unknown_tool`, `unknown_route`, `role_mismatch`, `budget_exhausted`, `task_not_retryable`, `reconciliation_required`, `reservation_not_pending`, `correction_conflict`, `dispatch_profile_mismatch`, `worker_binding_conflict`, `no_eligible_model`, `invalid_openchamber_settings` and `storage_error`. Protocol errors use normal MCP JSON-RPC errors.
+Tool failures set `isError: true` with `structuredContent` containing a stable `code` and a human-readable `message`. Codes are `invalid_arguments`, `unknown_tool`, `unknown_route`, `role_mismatch`, `budget_exhausted`, `task_not_retryable`, `reconciliation_required`, `reservation_not_pending`, `correction_conflict`, `checkpoint_conflict`, `dispatch_profile_mismatch`, `worker_binding_conflict`, `no_eligible_model`, `invalid_openchamber_settings` and `storage_error`. Protocol errors use normal MCP JSON-RPC errors.
 
 ## Development
 
