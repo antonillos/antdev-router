@@ -285,6 +285,9 @@ fn checkpoints_are_persistent_scoped_and_versioned_across_connections() {
         missing
     );
     let checkpoint = json!({
+        "delegation_mode":"supervised",
+        "denial_scope":["push:repo"],
+        "runtime_identity":{"version":"0.2.0","revision":null,"skillsFingerprint":null,"capabilitiesVersion":1},
         "authorization_refs":["event:42"],
         "decision_refs":["issue:8"],
         "worktree":{"path":dir.path(),"head":"abc123","snapshot":"v1:reviewed"},
@@ -1654,4 +1657,34 @@ fn cli_and_mcp_cannot_reserve_the_same_task_concurrently() {
     };
     assert_eq!(history["attempts"].as_array().unwrap().len(), 1);
     assert_eq!(history["attempts"][0]["token"], reservation["token"]);
+}
+
+#[test]
+fn selection_diagnoses_profile_ids_and_reports_catalog_availability() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(&dir.path().join("router.sqlite"));
+    let scope =
+        json!({"client":"opencode", "repo":dir.path(), "session":"s", "task":"t", "role":"c2"});
+    let result = server.tool(
+        "route_prepare_dispatch",
+        json!({"scope":scope,"available":["antdev-worker-c2", "unsupported-model"]}),
+    );
+    error(result.clone());
+    let detail = &result["structuredContent"];
+    assert_eq!(detail["code"], "no_eligible_model");
+    assert_eq!(detail["profileIds"], json!(["antdev-worker-c2"]));
+    assert_eq!(detail["alternatives"][0]["model"], "gpt-6.1-terra");
+    assert_eq!(detail["alternatives"][0]["available"], false);
+    let selection = ok(server.tool(
+        "route_prepare_dispatch",
+        json!({"scope":scope,"available":["gpt-6.2-sol", "gpt-6.1-terra"]}),
+    ));
+    assert_eq!(selection["model"], "gpt-6.1-terra");
+    let doctor = ok(server.tool("route_doctor", json!({})));
+    assert_eq!(
+        doctor["runtimeIdentity"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(doctor["runtimeIdentity"]["skillsFingerprint"], Value::Null);
+    assert_eq!(doctor["runtimeIdentity"]["capabilitiesVersion"], 1);
 }

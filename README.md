@@ -56,3 +56,9 @@ Configure your client to run `antdev-router mcp` over stdio. Use the same databa
 | Read scoped terminal correction attestations without tokens or private evidence | `route_terminal_correction_history` |
 
 [MCP arguments, results and errors](REFERENCE.md#mcp-server) · [Tests and quality gates](REFERENCE.md#development) · [MIT license](LICENSE)
+
+### Selection diagnostics and runtime identity
+
+Supply verified live model IDs in `available`; profile names identify worker configurations and are not model IDs. The router intersects the supplied IDs with the ordered route and retains its existing visibility, recovery and budget checks. On `no_eligible_model`, `profileIds` identifies supplied profile names and `alternatives` lists catalog entries in priority order with availability, visibility, prior failure and quarantine flags. Catalog alternatives are not evidence of live availability. Refresh live availability before retrying; an error does not reserve a launch.
+
+`route_doctor` returns `runtimeIdentity` with `version`, the build Git `revision` when available, a null `skillsFingerprint` (the router has no bundled skills), and `capabilitiesVersion`. Optional checkpoint fields `delegation_mode`, `denial_scope` and `runtime_identity` preserve supervisor context across restarts. Checkpoints are private references, not authorization grants.

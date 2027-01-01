@@ -50,6 +50,12 @@ pub(super) struct CheckpointSave {
 #[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delegation_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    denial_scope: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_identity: Option<RuntimeIdentity>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     authorization_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -64,6 +70,15 @@ struct Checkpoint {
     assignments: Vec<Assignment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     delivery: Option<Delivery>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RuntimeIdentity {
+    version: String,
+    revision: Option<String>,
+    skills_fingerprint: Option<String>,
+    capabilities_version: u32,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -114,12 +129,19 @@ impl Checkpoint {
     }
 
     fn fields(&self) -> impl Iterator<Item = &str> {
-        self.authorization_refs
+        self.delegation_mode
             .iter()
-            .chain(&self.decision_refs)
-            .chain(&self.progress)
-            .chain(&self.pending_checks)
             .map(String::as_str)
+            .chain(self.denial_scope.iter().map(String::as_str))
+            .chain(self.runtime_identity.iter().flat_map(|identity| {
+                std::iter::once(identity.version.as_str())
+                    .chain(identity.revision.as_deref())
+                    .chain(identity.skills_fingerprint.as_deref())
+            }))
+            .chain(self.authorization_refs.iter().map(String::as_str))
+            .chain(self.decision_refs.iter().map(String::as_str))
+            .chain(self.progress.iter().map(String::as_str))
+            .chain(self.pending_checks.iter().map(String::as_str))
             .chain(self.worktree.iter().flat_map(|worktree| {
                 [worktree.path.as_str(), worktree.head.as_str()]
                     .into_iter()

@@ -168,6 +168,19 @@ fn catalog_hidden_models(
         .collect()
 }
 
+#[derive(Debug)]
+pub struct NoEligibleModel {
+    pub profile_ids: Vec<String>,
+    pub alternatives: Vec<Value>,
+}
+
+impl std::fmt::Display for NoEligibleModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no eligible model")
+    }
+}
+impl std::error::Error for NoEligibleModel {}
+
 pub struct Scope {
     pub client: String,
     pub session: String,
@@ -669,7 +682,34 @@ fn eligible_choice<'a>(
         }
         return Ok(c);
     }
-    bail!("no eligible model")
+    let profile_ids = available
+        .iter()
+        .filter(|id| {
+            route
+                .choices
+                .iter()
+                .any(|c| c.profile == **id && c.model != **id)
+        })
+        .cloned()
+        .collect();
+    let mut alternatives = Vec::new();
+    for c in &route.choices {
+        let legacy = c.legacy_model(&s.client);
+        let attempted = history.iter().any(|a| {
+            technical(a)
+                && (a["model"] == c.model || (a["model"] == legacy && a["provider"] == c.provider))
+        });
+        alternatives.push(
+            json!({"profile": c.profile, "model": c.model, "provider": c.provider,
+            "available": available.contains(&c.model), "hidden": c.is_hidden(hidden),
+            "previouslyFailed": attempted, "quarantined": quarantined(tx, s, c, legacy)?}),
+        );
+    }
+    Err(NoEligibleModel {
+        profile_ids,
+        alternatives,
+    }
+    .into())
 }
 
 fn quarantined(tx: &Connection, s: &Scope, c: &Choice, legacy: &str) -> Result<bool> {

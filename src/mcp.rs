@@ -6,10 +6,10 @@ use crate::{
     review_plan::{self, ReviewRound},
 };
 use antdev_router::{
-    Catalog, LegacyRecovery, OPENCHAMBER_SETTINGS_ERROR, Scope, TerminalCorrection, bind_worker,
-    catalog_view, claim_dispatch, complete_assignment, confirm_dispatch, correct_terminal, init,
-    prepare_dispatch, recover_legacy, report, resume, select_with_dispatch, status,
-    terminal_correction_history,
+    Catalog, LegacyRecovery, NoEligibleModel, OPENCHAMBER_SETTINGS_ERROR, Scope,
+    TerminalCorrection, bind_worker, catalog_view, claim_dispatch, complete_assignment,
+    confirm_dispatch, correct_terminal, init, prepare_dispatch, recover_legacy, report, resume,
+    select_with_dispatch, status, terminal_correction_history,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -265,6 +265,11 @@ fn reply(result: Result<Value>) -> CallToolResult {
     match result {
         Ok(value) => CallToolResult::structured(value),
         Err(err) => {
+            if let Some(detail) = err.downcast_ref::<NoEligibleModel>() {
+                return CallToolResult::structured_error(json!({"code": "no_eligible_model",
+                    "message": "No eligible model. Pass verified live model IDs, not profile IDs; inspect alternatives and refresh availability before retrying.",
+                    "profileIds": detail.profile_ids, "alternatives": detail.alternatives}));
+            }
             let message = err.to_string();
             let Some(code) = public_error_code(&message) else {
                 return error("storage_error", "Router state operation failed");
@@ -582,7 +587,7 @@ impl Router {
     fn route_doctor(&self, Parameters(_): Parameters<Empty>) -> CallToolResult {
         self.with_db(|db| {
             db.query_row("SELECT count(*) FROM attempts", [], |row| row.get::<_, i64>(0))?;
-            Ok(json!({"version": env!("CARGO_PKG_VERSION"), "clients": self.catalog.keys().collect::<Vec<_>>(), "storage": "ok", "dispatch_claims": true}))
+            Ok(json!({"version": env!("CARGO_PKG_VERSION"), "clients": self.catalog.keys().collect::<Vec<_>>(), "storage": "ok", "dispatch_claims": true, "runtimeIdentity": {"version": env!("CARGO_PKG_VERSION"), "revision": option_env!("ANTDEV_ROUTER_REVISION"), "skillsFingerprint": null, "capabilitiesVersion": 1}}))
         })
     }
 }
